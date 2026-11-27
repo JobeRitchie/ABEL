@@ -20,7 +20,7 @@ import os
 import pickle
 import shutil
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -1107,7 +1107,6 @@ class TemporalRefinementService:
 
         # Load all model payloads once
         model_payloads: dict[str, dict[str, Any]] = {}
-        gpu_or_xgb = False
         for bid, ver in model_versions.items():
             state_path = project_root / "derived" / "models" / ver / "model_state.pkl"
             if not state_path.exists():
@@ -1121,9 +1120,10 @@ class TemporalRefinementService:
                     is_xgb_model = _contains_xgboost(model_obj)
                     payload["_is_xgb"] = is_xgb_model
                     if is_xgb_model:
-                        gpu_or_xgb = True
                         # A GPU-trained booster would copy every window matrix
                         # host→device on each call; scoring on the CPU is ~8x faster.
+                        # Moving it here, before any worker starts, is also what
+                        # makes scoring sessions on several threads safe.
                         xgb_predict.ensure_cpu_prediction(model_obj)
 
         # Only pay for R3D when a model actually consumes it.  Models trained
@@ -1180,9 +1180,6 @@ class TemporalRefinementService:
         animal_traces_dir.mkdir(parents=True, exist_ok=True)
 
         workers = self._resolve_inference_workers(cfg, len(target_sessions), progress_cb)
-        if gpu_or_xgb and workers > 1:
-            self._emit(progress_cb, "XGBoost/GPU model detected; reducing to 1 worker.")
-            workers = 1
 
         trace_paths: dict[str, str] = {}
         chunk_trace_paths: dict[str, str] = {}
@@ -1311,9 +1308,8 @@ class TemporalRefinementService:
                         pred_prob = np.clip(np.max(probs_arr, axis=1), 0.0, 1.0)
                 return bid, pred_prob
 
-            # Run predictions sequentially: XGBoost CUDA is not thread-safe
-            # for concurrent calls on Windows; GPU CUDA streams are already used
-            # efficiently within each booster.predict(DMatrix) call.
+            # One behavior at a time within a session: each CPU predict call is
+            # already multithreaded, and sessions are what run in parallel.
             pred_results: dict[str, np.ndarray] = {}
             for bid in active_bids:
                 checkpoint()
@@ -1641,6 +1637,37 @@ class TemporalRefinementService:
     # POSTPROCESS: bouts from probability traces
     # ==================================================================
 
+    def _review_overrides_by_behavior(self) -> dict[str, dict[str, Any]]:
+        """Saved bout settings per behavior, keyed like the trace columns.
+
+        Reads ``by_behavior`` in ``config/temporal_review_settings.json``. The
+        ``target_behavior`` entry is the shared control state, not a behavior,
+        so it is left out.
+        """
+        path = self._require_project_root() / "config" / "temporal_review_settings.json"
+        raw = read_json(path, {}) if path.exists() else {}
+        by_behavior = raw.get("by_behavior", {}) if isinstance(raw, dict) else {}
+        casts = {
+            "onset_threshold": float,
+            "min_bout_duration_frames": int,
+            "merge_gap_frames": int,
+        }
+        out: dict[str, dict[str, Any]] = {}
+        for key, values in (by_behavior or {}).items():
+            if str(key) == "target_behavior" or not isinstance(values, dict):
+                continue
+            picked: dict[str, Any] = {}
+            for name, cast in casts.items():
+                if values.get(name) is None:
+                    continue
+                try:
+                    picked[name] = cast(values[name])
+                except (TypeError, ValueError):
+                    continue
+            if picked:
+                out[self._safe_name(str(key))] = picked
+        return out
+
     def run_temporal_refinement_postprocess(
         self,
         concept_id: str,
@@ -1699,8 +1726,30 @@ class TemporalRefinementService:
             + (" (competition split by winning behavior's probability)" if per_behavior_mode else ""),
         )
 
+        # One multi-behavior trace holds behaviors with very different time
+        # scales (a 0.5 s head scan, a freeze bout with 2 s pauses), so each
+        # behavior is cleaned with its own saved review settings. The passed
+        # config covers behaviors that have none.
+        cfg_by_behavior: dict[str, TemporalRefinementConfig] = {}
+        if per_behavior_mode:
+            overrides = self._review_overrides_by_behavior()
+            for beh_id, _pcol in postprocess_targets:
+                values = overrides.get(beh_id)
+                if values:
+                    cfg_by_behavior[beh_id] = replace(cfg, **values)
+            if cfg_by_behavior:
+                self._emit(
+                    progress_cb,
+                    f"Using saved per-behavior bout settings for {len(cfg_by_behavior)} "
+                    f"of {len(postprocess_targets)} behavior(s).",
+                )
+
         cfg_payload = asdict(cfg)
         cfg_payload.update({"concept_id": concept_id, "source_inference": str(inference_dir)})
+        if cfg_by_behavior:
+            cfg_payload["by_behavior"] = {
+                b: asdict(c) for b, c in sorted(cfg_by_behavior.items())
+            }
         parameter_hash = self._provenance.config_hash(cfg_payload)
         artifact_root = self._artifact_root(concept_id)
         run_dir = artifact_root / f"postprocess_{parameter_hash}"
@@ -1733,6 +1782,7 @@ class TemporalRefinementService:
 
         for t_idx, (beh_id, pcol) in enumerate(postprocess_targets, 1):
             beh_tag = self._safe_name(beh_id)
+            beh_cfg = cfg_by_behavior.get(beh_id, cfg)
             for idx, (sid, tp) in enumerate(trace_paths.items(), 1):
                 if per_behavior_mode:
                     self._emit(progress_cb, f"Postprocess behavior {t_idx}/{len(postprocess_targets)} [{beh_id}] session {idx}/{len(trace_paths)}: {sid}")
@@ -1743,19 +1793,21 @@ class TemporalRefinementService:
                 raw = np.nan_to_num(tdf[col].to_numpy(dtype=np.float32), nan=0.0)
                 fps_scale = fps_scales.get(str(sid))
                 # A window of 1 means smoothing is off and must stay off.
-                smooth_window = int(cfg.smoothing_window)
+                smooth_window = int(beh_cfg.smoothing_window)
                 if smooth_window > 1:
                     smooth_window = scaled_frames(smooth_window, fps_scale, minimum=2)
-                smooth = smooth_probabilities(raw, cfg.smoothing_method, smooth_window)
+                smooth = smooth_probabilities(raw, beh_cfg.smoothing_method, smooth_window)
                 if smooth.size == 0:
                     continue
 
-                binary = threshold_probabilities(smooth, onset_thresh=float(cfg.onset_threshold))
+                binary = threshold_probabilities(
+                    smooth, onset_thresh=float(beh_cfg.onset_threshold)
+                )
                 binary = merge_close_bouts(
-                    binary, scaled_frames(cfg.merge_gap_frames, fps_scale, minimum=0)
+                    binary, scaled_frames(beh_cfg.merge_gap_frames, fps_scale, minimum=0)
                 )
                 binary = remove_short_bouts(
-                    binary, scaled_frames(cfg.min_bout_duration_frames, fps_scale)
+                    binary, scaled_frames(beh_cfg.min_bout_duration_frames, fps_scale)
                 )
                 intervals = binary_trace_to_intervals(binary)
 
@@ -1805,6 +1857,14 @@ class TemporalRefinementService:
                 "onset_threshold": float(cfg.onset_threshold),
                 "min_bout_duration_frames": cfg.min_bout_duration_frames,
                 "merge_gap_frames": cfg.merge_gap_frames,
+            },
+            "postprocess_by_behavior": {
+                b: {
+                    "onset_threshold": float(c.onset_threshold),
+                    "min_bout_duration_frames": int(c.min_bout_duration_frames),
+                    "merge_gap_frames": int(c.merge_gap_frames),
+                }
+                for b, c in sorted(cfg_by_behavior.items())
             },
             "bout_paths": bout_paths,
             "per_behavior_bout_paths": per_behavior_bout_paths,

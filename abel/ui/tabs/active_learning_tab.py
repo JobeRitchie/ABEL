@@ -6416,6 +6416,9 @@ class ActiveLearningTab(QWidget):
             if is_cancelled(cancel_flag):
                 raise PipelineCancelledError("PIPELINE_CANCELLED_BY_USER")
 
+        # Lets the chunk worker processes follow a pause (see context_chunk_pool).
+        _check_cancel.flag = cancel_flag  # type: ignore[attr-defined]
+
         # Fast path: random bootstrap requires no pose/context preprocessing or model training.
         selected_mode = str(self._mode.currentData() or "uncertainty")
         if selected_mode == "random_absent":
@@ -6795,8 +6798,30 @@ class ActiveLearningTab(QWidget):
                  / "representations.manifest.json").unlink(missing_ok=True)
                 pose_schema_current = True
 
+            # Chunk threads queue on the interpreter lock, so long video work
+            # runs in worker processes, the same rule the Features tab applies.
+            from types import SimpleNamespace  # noqa: PLC0415
+            from abel.services import context_chunk_pool  # noqa: PLC0415
+            use_chunk_processes = bool(use_video_features) and FeaturePrepService._worth_chunk_processes(
+                [
+                    SimpleNamespace(video_path=_job[3], session_id=_job[1], individuals=[])
+                    for _job in session_jobs
+                ],
+                PrepConfig(use_video_features=True),
+                set(),
+            )
+            if use_chunk_processes:
+                _progress(
+                    current_step,
+                    total_steps,
+                    "Video features: frame chunks run in worker processes for this run.",
+                    None,
+                    0.0,
+                )
+
             def _process_one_session(job: tuple[int, str, str, Path, Path, float]) -> tuple[int, str, float]:
                 job_index, session_id, subject_id, video_path, pose_path, fps = job
+                _check_cancel()
                 step_started = self._cancel_flag.clock()
                 PoseProcessingService().extract_and_save_frame_pose_features(
                     project_root=self._project_root,
@@ -6838,6 +6863,7 @@ class ActiveLearningTab(QWidget):
                             f"{session_id}: {msg}",
                         )
 
+                _check_cancel()
                 if use_video_features:
                     ContextFeatureService().compute_frame_context(
                         project_root=self._project_root,
@@ -6851,30 +6877,43 @@ class ActiveLearningTab(QWidget):
                         intra_session_workers=intra_session_workers,
                         warning_cb=_collect_gpu_warning,
                         keypoint_aliases=kp_aliases,
+                        cancel_check=_check_cancel,
+                        use_chunk_processes=use_chunk_processes,
                     )
                 return job_index, session_id, self._cancel_flag.clock() - step_started
 
-            with cf.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                future_to_job = {
-                    executor.submit(_process_one_session, job): job
-                    for job in session_jobs
-                }
-                done_count = 0
-                for future in cf.as_completed(future_to_job):
-                    _check_cancel()
-                    job_index, session_id, duration = future.result()
-                    done_count += 1
-                    with _chunk_lock:
-                        _chunk_fracs.pop(session_id, None)
-                    current_step += 1
-                    _feat_label = "pose + context features" if use_video_features else "pose features"
-                    _progress(
-                        current_step,
-                        total_steps,
-                        f"[{job_index}/{summary.n_sessions}] Processed session {session_id} ({_feat_label}).",
-                        f"Processed session {done_count}/{len(session_jobs)}: {session_id}",
-                        duration,
-                    )
+            try:
+                with cf.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    future_to_job = {
+                        executor.submit(_process_one_session, job): job
+                        for job in session_jobs
+                    }
+                    done_count = 0
+                    try:
+                        for future in cf.as_completed(future_to_job):
+                            _check_cancel()
+                            job_index, session_id, duration = future.result()
+                            done_count += 1
+                            with _chunk_lock:
+                                _chunk_fracs.pop(session_id, None)
+                            current_step += 1
+                            _feat_label = "pose + context features" if use_video_features else "pose features"
+                            _progress(
+                                current_step,
+                                total_steps,
+                                f"[{job_index}/{summary.n_sessions}] Processed session {session_id} ({_feat_label}).",
+                                f"Processed session {done_count}/{len(session_jobs)}: {session_id}",
+                                duration,
+                            )
+                    except PipelineCancelledError:
+                        # Queued sessions never start; running ones stop at
+                        # their next cancel check instead of finishing.
+                        for _fut in future_to_job:
+                            _fut.cancel()
+                        raise
+            finally:
+                # Frees the chunk workers' GPU memory before the next stage.
+                context_chunk_pool.shutdown()
             if pose_schema_current:
                 # Every session's pose parquet now matches the current schema.
                 try:

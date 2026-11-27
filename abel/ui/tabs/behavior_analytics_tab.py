@@ -1696,11 +1696,8 @@ class BehaviorAnalyticsTab(QWidget):
         return controls
 
     def _default_facet_controls(self) -> dict[str, str]:
-        """Default facet state: split on the first factor, combine the rest."""
-        controls = {f: FACET_COMBINE for f in self._factor_definitions}
-        if self._factor_definitions:
-            controls[self._factor_definitions[0]] = FACET_SPLIT
-        return controls
+        """Default facet state: every factor combined (one pooled "All" series)."""
+        return {f: FACET_COMBINE for f in self._factor_definitions}
 
     def _normalize_facet_controls(
         self, controls: dict[str, str] | None
@@ -1708,9 +1705,8 @@ class BehaviorAnalyticsTab(QWidget):
         """Drop stale factors and add missing ones (defaulting to combine).
 
         Keeps the facet controls coherent with the current factor definitions.
-        All-combine is a valid state, it pools every session into one "All"
-        series; fresh projects instead seed a split via
-        :meth:`_default_facet_controls`.
+        All-combine pools every session into one "All" series and is also
+        the default for fresh projects (:meth:`_default_facet_controls`).
         """
         defs = self._factor_definitions
         if not defs:
@@ -5321,10 +5317,8 @@ class _SummaryStatsWidget(QWidget):
             )
             return
         self._host._factor_definitions.append(name)
-        # New factor defaults to splitting if it's the first one, else combine.
-        self._host._facet_controls[name] = (
-            FACET_SPLIT if len(self._host._factor_definitions) == 1 else FACET_COMBINE
-        )
+        # A new factor starts combined; the user picks what to split.
+        self._host._facet_controls[name] = FACET_COMBINE
         self._host._sync_session_groups()
         self._refresh_session_table()
         self._host._refresh_group_selectors()
@@ -7426,9 +7420,12 @@ class _GraphsWidget(QWidget):
                 )
             else:
                 head = f"{res.test}: {format_p(res.p)} {p_stars(res.p)}"
+            # Kept out of tight_layout: in a small-multiples grid the label is
+            # wider than a panel, and counting it squeezes every axes to a sliver.
             ax.text(0.98, 0.98, head, ha="right", va="top", transform=ax.transAxes,
                     fontsize=fs, color="black",
-                    bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#90a4ae", alpha=0.85))
+                    bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#90a4ae", alpha=0.85),
+                    ).set_in_layout(False)
             head_lines = head.count("\n") + 1
             sig = [c for c in res.significant_comparisons() if c.a in pos and c.b in pos]
             sig.sort(key=lambda c: abs(pos[c.a] - pos[c.b]))

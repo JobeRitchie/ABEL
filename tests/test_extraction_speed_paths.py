@@ -343,3 +343,42 @@ def test_a_jump_that_lands_elsewhere_falls_back_to_reading(video, monkeypatch):
     monkeypatch.setattr(r3d, "_SEEK_GAP_FRAMES", 10)
     clips, kept = R3DFeatureService._decode_clips(video, starts, ends, tracks, animal_row)
     assert kept == want_kept and np.array_equal(clips, want)
+
+
+# ── Active Learning tab extraction wiring ─────────────────────────────────
+
+def _context_calls_in(path: Path) -> list:
+    import ast
+
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("compute_frame_context", "compute_frame_context_multi")
+    ]
+
+
+def test_active_learning_extraction_can_be_stopped_and_uses_worker_processes():
+    """The tab's own extraction passes the cancel check and the process switch.
+
+    Without them Stop waited for every queued session, and frame chunks ran on
+    threads that queue on the interpreter lock.
+    """
+    import abel.ui.tabs.active_learning_tab as tab
+
+    calls = _context_calls_in(Path(tab.__file__))
+    assert calls, "expected the tab to extract context features"
+    for call in calls:
+        passed = {kw.arg for kw in call.keywords}
+        assert {"cancel_check", "use_chunk_processes"} <= passed
+
+
+def test_dense_inference_no_longer_drops_to_one_worker_for_xgboost():
+    import inspect
+
+    from abel.temporal_refinement.temporal_refinement_service import TemporalRefinementService
+
+    src = inspect.getsource(TemporalRefinementService.run_temporal_refinement_inference)
+    assert "workers = 1" not in src
+    assert "ensure_cpu_prediction" in src
