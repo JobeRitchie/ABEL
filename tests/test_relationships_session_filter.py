@@ -99,3 +99,43 @@ def test_groups_survive_a_graphs_level_filter_on_another_level() -> None:
     # Split and combine choices on the Graphs tab still carry over.
     host._facet_controls = {"Phase": FACET_COMBINE, "Sex": FACET_COMBINE}
     assert W._build_session_group_map(p, {"s2": [], "s4": []}) == {"s2": "All", "s4": "All"}
+
+
+def test_hmm_fit_is_regrouped_in_place_by_its_own_group_by_row() -> None:
+    """Changing the HMM grouping rewrites the group layer, never the fit."""
+    from abel.ui.tabs.behavior_analytics_tab import (
+        FACET_COMBINE, FACET_SPLIT, facet_session_labels,
+    )
+
+    p = _panel({})
+    host = p._host
+    factors = ["Phase", "Sex"]
+    host._facet_controls = {"Phase": FACET_COMBINE, "Sex": FACET_SPLIT}
+    host._session_groups_for_controls = lambda c: facet_session_labels(
+        host._session_factors, factors, c
+    )[0]
+    host._split_factors_for_controls = lambda c: [f for f in factors if c.get(f) == FACET_SPLIT]
+    host._ordered_group_list = lambda avail, _split=None: sorted(avail)
+    for name in ("_hmm_group_controls", "_hmm_session_groups", "_hmm_group_map",
+                 "_hmm_group_order", "_apply_hmm_groups"):
+        setattr(p, name, (lambda n: lambda *a: getattr(W, n)(p, *a))(name))
+    p._settings.n_permutations = 50
+    fit = {"n_states": 2, "transition_matrix": [[0.9, 0.1], [0.2, 0.8]],
+           "session_occupancy": {"s1": [0.9, 0.1], "s2": [0.6, 0.4],
+                                 "s3": [0.3, 0.7], "s4": [0.2, 0.8]}}
+    p._hmm_result = dict(fit)
+
+    # Untouched, the row follows the Graphs tab's split (Sex).
+    assert p._apply_hmm_groups() is True
+    assert p._hmm_result["groups"] == ["F", "M"]
+    assert p._apply_hmm_groups() is False, "same grouping is not recomputed"
+
+    # The panel's own choice wins over Graphs, and can keep one level only.
+    p._settings.hmm_group_controls = {"Phase": FACET_SPLIT, "Sex": "F"}
+    assert p._apply_hmm_groups() is True
+    assert p._hmm_result["groups"] == ["Conditioning", "Extinction"]
+    assert p._hmm_result["session_groups"] == {"s1": "Conditioning", "s2": "Extinction"}
+    assert p._hmm_result["group_occ_mean"]["Extinction"] == [0.6, 0.4]
+    assert list(p._hmm_result["pval_occ"]) == ["('Conditioning', 'Extinction')"]
+    for key, val in fit.items():
+        assert p._hmm_result[key] == val, "the fit itself is untouched"

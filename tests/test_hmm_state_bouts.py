@@ -489,3 +489,56 @@ def test_display_only_settings_do_not_invalidate_a_fit():
     a = hmm_input_fingerprint(seq, ["b0"], MotifSettings(ngram_top_k=15, umap_n_neighbors=10))
     b = hmm_input_fingerprint(seq, ["b0"], MotifSettings(ngram_top_k=30, umap_n_neighbors=25))
     assert a == b
+
+
+def test_group_layer_is_recomputed_from_a_fit_without_refitting():
+    """Regrouping reads only the per-session occupancy the fit already made."""
+    from abel.services.behavioral_motif_service import occupancy_group_stats
+
+    occ = {
+        "a1": [0.9, 0.1], "a2": [0.8, 0.2], "a3": [0.85, 0.15],
+        "b1": [0.2, 0.8], "b2": [0.3, 0.7], "b3": [0.25, 0.75],
+        "x": [0.5, 0.5],
+    }
+    by_drug = {"a1": "Sal", "a2": "Sal", "a3": "Sal", "b1": "Drug", "b2": "Drug", "b3": "Drug"}
+    first = occupancy_group_stats(occ, by_drug, 2, 200, 0, group_order=["Sal", "Drug"])
+    assert first["groups"] == ["Sal", "Drug"]
+    assert "x" not in first["session_groups"], "an ungrouped session is left out"
+    assert first["group_occ_mean"]["Sal"] == pytest.approx([0.85, 0.15])
+    assert list(first["pval_occ"]) == ["('Sal', 'Drug')"]
+    assert all(0 < p <= 1 for p in first["pval_occ"]["('Sal', 'Drug')"])
+    assert first == occupancy_group_stats(occ, by_drug, 2, 200, 0, group_order=["Sal", "Drug"])
+
+    by_cohort = {"a1": "DG", "b1": "DG", "a2": "CAB", "b2": "CAB", "a3": "DC", "b3": "DC"}
+    second = occupancy_group_stats(occ, by_cohort, 2, 200, 0)
+    assert second["groups"] == ["CAB", "DC", "DG"]
+    assert len(second["pval_occ"]) == 3
+    assert second["group_occ_mean"]["DG"] == pytest.approx([0.55, 0.45])
+
+    pooled = occupancy_group_stats(occ, {s: "All" for s in occ}, 2, 200, 0)
+    assert pooled["groups"] == ["All"] and pooled["pval_occ"] == {}
+
+
+def test_group_tests_are_corrected_and_latency_is_tested():
+    from abel.services.behavioral_motif_service import adjust_pvalues, hmm_group_stats
+
+    nan = float("nan")
+    assert adjust_pvalues([0.01, 0.04, 0.03], "holm").tolist() == pytest.approx([0.03, 0.06, 0.06])
+    assert adjust_pvalues([0.01, 0.04, 0.03], "fdr_bh").tolist() == pytest.approx([0.03, 0.04, 0.04])
+    held = adjust_pvalues([0.01, nan, 0.04], "holm")
+    assert held[0] == pytest.approx(0.02) and np.isnan(held[1]), "NaN is not a test"
+    assert adjust_pvalues([0.5, 0.9], "holm").max() <= 1.0
+
+    occ = {f"a{i}": [0.9 - 0.01 * i, 0.1 + 0.01 * i] for i in range(5)}
+    occ.update({f"b{i}": [0.2 + 0.01 * i, 0.8 - 0.01 * i] for i in range(5)})
+    groups = {s: ("A" if s.startswith("a") else "B") for s in occ}
+    lat = {s: {"latency_s": [1.0 + i, nan], "entered": [True, False]}
+           for i, s in enumerate(sorted(occ))}
+    res = hmm_group_stats(occ, groups, 2, 500, 0, state_latency=lat, correction="holm")
+    pair = "('A', 'B')"
+    assert res["pval_correction"] == "holm"
+    assert all(a >= r for a, r in zip(res["pval_occ"][pair], res["pval_occ_raw"][pair]))
+    assert res["pval_latency"][pair][0] < 0.05, "A entered state 0 first"
+    assert np.isnan(res["pval_latency"][pair][1]), "nobody entered state 1"
+    raw = hmm_group_stats(occ, groups, 2, 500, 0, state_latency=lat, correction="none")
+    assert raw["pval_occ"] == raw["pval_occ_raw"] == res["pval_occ_raw"]

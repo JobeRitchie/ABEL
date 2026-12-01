@@ -7,10 +7,20 @@ entry here and update ``VERSION_DATE`` to that release's date.
 from __future__ import annotations
 
 # Date of the current ``abel.__version__`` release.
-VERSION_DATE = "November 24, 2026"
+VERSION_DATE = "December 1, 2026"
 
 # (version, date, [bullet lines]), newest first.
 CHANGELOG: list[tuple[str, str, list[str]]] = [
+    ("0.37.0", "December 1, 2026", [
+        'New: Group by row in HMM Analysis. For each factor choose combine, split, or one level. Changing it regroups the finished fit at once. The HMM is not run again and the fit is no longer marked stale when groups change.',
+        'New: Correction setting for the HMM group tests. Choose Holm (default), FDR, or none. It applies across every pair of groups and every state. View HMM Stats lists corrected and raw p-values.',
+        'New: Group test on latency to enter each state, with significance stars on the latency view. Subjects that never entered a state are left out of that test.',
+        'Changed: HMM occupancy stars now use Holm-corrected p-values. Set Correction to None to see the earlier raw values.',
+        'Fixed bout cleanup of a multi-behavior trace using one setting for every behavior. Each behavior now uses its own saved onset threshold, minimum bout and merge gap.',
+        'Faster dense inference. Sessions are scored on several workers for XGBoost and GPU models too.',
+        'Stop in Active Learning extraction now cancels queued sessions and stops running ones at their next check. Long video work runs in worker processes, as in the Features tab.',
+        'New factors and fresh projects start with every factor combined in Analytics. The summary label no longer squeezes small-multiples panels.',
+    ]),
     ("0.36.1", "November 24, 2026", [
         'Fixed feature extraction failing with "All arrays must be of the same length" when a pose file had less than one second of tracking. One very short session stopped the whole run. This is a different cause from the 0.36.0 fix.',
         'New: Pose Files Too Short warning. After feature extraction, a window lists every session whose pose file is shorter than one second or one segment window, with the file name and frame count. Show Details gives the full paths.',

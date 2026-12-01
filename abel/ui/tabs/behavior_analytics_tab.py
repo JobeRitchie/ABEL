@@ -59,6 +59,7 @@ from PySide6.QtCore import Qt, QObject, QThreadPool, QTimer, QMimeData, QEvent, 
 from PySide6.QtGui import QAction, QDrag, QFont, QKeySequence, QGuiApplication, QValidator
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -13071,6 +13072,15 @@ class _BehaviorMotifWidget(QWidget):
 
     def _rebuild_session_filter(self) -> None:
         """One "(all levels)" / level dropdown per factor defined in Summary."""
+        # Factors or their assignments changed: the HMM grouping follows, and
+        # a shown fit is regrouped in place.
+        self._refresh_hmm_facet()
+        if getattr(self, "_hmm_result", None) and self._host._raw_bouts:
+            try:
+                if self._apply_hmm_groups():
+                    self._render_hmm()
+            except Exception:
+                logger.exception("Could not regroup the HMM result.")
         factors = list(self._host._factor_definitions)
         levels = self._host._levels_by_factor()
         sig = tuple((f, tuple(levels.get(f, []))) for f in factors)
@@ -13715,6 +13725,38 @@ class _BehaviorMotifWidget(QWidget):
         layout.addLayout(ctrl1)
         layout.addLayout(ctrl2)
 
+        # Grouping is applied to the finished fit, so it has its own row and
+        # changing it never asks for a re-fit.
+        self._hmm_facet = _FacetControls("Group by (applies to the finished fit, no re-run needed):")
+        self._hmm_facet.setToolTip(
+            "How the fitted subjects are grouped for the occupancy and latency\n"
+            "comparisons. For each factor: combine pools across it, split makes\n"
+            "one group per level, and choosing a level keeps only those subjects.\n"
+            "The HMM assigns every subject its own values, so regrouping only\n"
+            "recomputes the group means and tests. It does not re-fit the model."
+        )
+        self._hmm_facet.changed.connect(self._on_hmm_groups_changed)
+        self._hmm_corr_combo = QComboBox()
+        self._hmm_corr_combo.addItem("Holm", userData="holm")
+        self._hmm_corr_combo.addItem("FDR (Benjamini-Hochberg)", userData="fdr_bh")
+        self._hmm_corr_combo.addItem("None (raw p)", userData="none")
+        self._hmm_corr_combo.setCurrentIndex(max(0, self._hmm_corr_combo.findData(
+            str(getattr(self._settings, "hmm_pval_correction", "holm")))))
+        self._hmm_corr_combo.setToolTip(
+            "Multiple-comparison correction for the group tests on state\n"
+            "occupancy and on latency. Each measure is corrected as one family:\n"
+            "every pair of groups times every state. The stars use the corrected\n"
+            "p-values; View HMM Stats lists corrected and raw side by side.\n"
+            "Applies immediately, no re-run needed."
+        )
+        self._hmm_corr_combo.currentIndexChanged.connect(self._on_hmm_correction_changed)
+        ctrl3 = QHBoxLayout()
+        ctrl3.addWidget(self._hmm_facet)
+        ctrl3.addWidget(QLabel("Correction:"), 0, Qt.AlignmentFlag.AlignBottom)
+        ctrl3.addWidget(self._hmm_corr_combo, 0, Qt.AlignmentFlag.AlignBottom)
+        ctrl3.addStretch(1)
+        layout.addLayout(ctrl3)
+
         # Progress for Run HMM and Auto-calibrate, which share one bar.  The
         # signal object lives on the UI thread, so the worker's emits are
         # queued onto it.
@@ -13887,12 +13929,14 @@ class _BehaviorMotifWidget(QWidget):
         # Populate group pickers from newly loaded data
         self._refresh_group_combos()
         self._rebuild_session_filter()
+        self._refresh_hmm_facet()
 
         # Redraw the restored HMM against the data that just loaded, so the
         # panel is populated on open instead of demanding a re-fit.
         restored = ""
         if self._hmm_result and not self._hmm_result.get("error"):
             try:
+                self._apply_hmm_groups()
                 self._render_hmm()
                 restored = (
                     f"  Restored the saved {self._hmm_result.get('n_states', '?')}-state "
@@ -13974,6 +14018,10 @@ class _BehaviorMotifWidget(QWidget):
         self._hmm_bf_combo.setCurrentIndex(1 if _bf_src == "posterior_topn" else 0)
         self._hmm_topn_spin.setValue(int(getattr(self._settings, "hmm_state_bout_top_n", 5)))
         self._hmm_topn_spin.setVisible(_bf_src == "posterior_topn")
+        self._hmm_corr_combo.blockSignals(True)
+        self._hmm_corr_combo.setCurrentIndex(max(0, self._hmm_corr_combo.findData(
+            str(getattr(self._settings, "hmm_pval_correction", "holm")))))
+        self._hmm_corr_combo.blockSignals(False)
         self._set_session_filter_combos()
 
     def _save_settings(self) -> None:
@@ -14043,6 +14091,115 @@ class _BehaviorMotifWidget(QWidget):
             for sid in sequences
             if (grp := groups.get(label_map.get(sid, sid), ""))
         }
+
+    # ── HMM grouping (applied after the fit) ──────────────────────────
+
+    def _hmm_group_controls(self) -> dict[str, str]:
+        """The HMM panel's own facet state.
+
+        Until the user touches the HMM "Group by" row it follows the Graphs
+        tab's split factors, which is what this panel used before it had one.
+        """
+        saved = getattr(self._settings, "hmm_group_controls", None)
+        if isinstance(saved, dict) and saved:
+            return {str(k): str(v) for k, v in saved.items()}
+        return {
+            f: (mode if mode in (FACET_COMBINE, FACET_SPLIT) else FACET_COMBINE)
+            for f, mode in (getattr(self._host, "_facet_controls", None) or {}).items()
+        }
+
+    def _hmm_session_groups(self) -> dict[str, str]:
+        """Session label -> group under the HMM panel's own grouping."""
+        return self._host._session_groups_for_controls(self._hmm_group_controls())
+
+    def _hmm_group_map(self, session_ids: Any) -> dict[str, str]:
+        groups = self._hmm_session_groups()
+        label_map = self._host._session_label_by_session
+        return {
+            sid: grp
+            for sid in session_ids
+            if (grp := groups.get(label_map.get(sid, sid), ""))
+        }
+
+    def _hmm_group_order(self, groups: Any) -> list[str]:
+        return self._host._ordered_group_list(
+            set(groups),
+            self._host._split_factors_for_controls(self._hmm_group_controls()),
+        )
+
+    def _refresh_hmm_facet(self) -> None:
+        facet = getattr(self, "_hmm_facet", None)
+        if facet is None:
+            return
+        facet.blockSignals(True)
+        facet.rebuild(
+            list(self._host._factor_definitions), self._host._levels_by_factor()
+        )
+        facet.set_state(self._hmm_group_controls())
+        facet.blockSignals(False)
+
+    def _apply_hmm_groups(self) -> bool:
+        """Regroup the shown fit under the current grouping.
+
+        Rewrites only the group layer of the result (means, SEMs, pairwise
+        tests) from the per-subject occupancy the fit already produced.
+        Returns True when the grouping actually changed.
+        """
+        from abel.services.behavioral_motif_service import hmm_group_stats
+
+        result = self._hmm_result
+        occ = result.get("session_occupancy") if result else None
+        if not occ or result.get("error"):
+            return False
+        group_map = self._hmm_group_map(occ)
+        correction = str(getattr(self._settings, "hmm_pval_correction", "holm"))
+        if (
+            group_map == (result.get("session_groups") or {})
+            and result.get("pval_correction") == correction
+            and "pval_latency" in result
+        ):
+            return False
+        busy = QApplication.instance() is not None
+        if busy:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            result.update(hmm_group_stats(
+                occ, group_map, int(result["n_states"]),
+                int(self._settings.n_permutations),
+                int(self._settings.permutation_seed),
+                group_order=self._hmm_group_order(group_map.values()),
+                state_latency=result.get("state_latency") or {},
+                correction=correction,
+            ))
+        finally:
+            if busy:
+                QApplication.restoreOverrideCursor()
+        return True
+
+    def _on_hmm_correction_changed(self) -> None:
+        self._settings.hmm_pval_correction = str(
+            self._hmm_corr_combo.currentData() or "holm"
+        )
+        self._on_hmm_groups_changed()
+
+    def _on_hmm_groups_changed(self) -> None:
+        self._settings.hmm_group_controls = self._hmm_facet.state()
+        self._save_settings()
+        if not self._hmm_result or self._hmm_result.get("error"):
+            return
+        if self._apply_hmm_groups():
+            # A comparison chosen for the old groups may not exist any more.
+            self._motif_selected_comparisons = None
+            if self._project_root is not None:
+                save_hmm_result(
+                    self._project_root, self._hmm_result, self._hmm_result_scope()
+                )
+        self._render_hmm()
+        groups = self._hmm_result.get("groups") or []
+        self._status_lbl.setText(
+            f"HMM regrouped without re-fitting: {len(groups)} group(s)"
+            + (f" ({', '.join(groups)})." if groups else ".")
+        )
 
     @staticmethod
     def _dedup_consecutive(
@@ -15650,7 +15807,9 @@ class _BehaviorMotifWidget(QWidget):
             n_permutations=int(self._settings.n_permutations),
             permutation_seed=int(self._settings.permutation_seed),
         )
-        session_group_map = self._build_session_group_map(sequences)
+        session_group_map = self._hmm_group_map(sequences)
+        group_order = self._hmm_group_order(session_group_map.values())
+        pval_correction = str(getattr(self._settings, "hmm_pval_correction", "holm"))
 
         # Filter out deeply overlapping concurrent bouts before HMM encoding
         overlap_tol = self._settings.bout_overlap_tolerance_s
@@ -15671,8 +15830,7 @@ class _BehaviorMotifWidget(QWidget):
         }
         animal_scope = self._host._animal_scope
         input_fingerprint = hmm_input_fingerprint(
-            sequences, bids, settings_snap, self._panel_session_groups(),
-            animal_scope=animal_scope,
+            sequences, bids, settings_snap, animal_scope=animal_scope,
         )
 
         self._hmm_run_btn.setText("Running\u2026")
@@ -15762,62 +15920,22 @@ class _BehaviorMotifWidget(QWidget):
             hmm_res["fps"] = fps
             hmm_res["frame_offsets"] = frame_offsets
             hmm_res["session_end_s"] = session_end_s
-            # Per-group occupancy with SEM
-            per_group_occ: dict[str, list[list[float]]] = {}
-            for sid, fracs in occ.items():
-                grp = session_group_map.get(sid, "")
-                if grp:
-                    per_group_occ.setdefault(grp, []).append(list(fracs))
-            group_occ_mean: dict[str, list[float]] = {}
-            group_occ_sem: dict[str, list[float]] = {}
-            for grp, all_fracs in per_group_occ.items():
-                arr = np.array(all_fracs)
-                group_occ_mean[grp] = arr.mean(axis=0).tolist()
-                if arr.shape[0] > 1:
-                    group_occ_sem[grp] = (arr.std(axis=0, ddof=1) / np.sqrt(arr.shape[0])).tolist()
-                else:
-                    group_occ_sem[grp] = [0.0] * n_states
-            # Permutation test: compare ALL pairwise group combinations
-            groups = sorted(per_group_occ.keys())
-            pval_occ: dict[tuple[str, str], np.ndarray] = {}
-            from itertools import combinations as _hmm_combos
-            pairs = list(_hmm_combos(groups, 2))
-            n_tests = max(len(pairs) * n_states, 1)
-            for pi, (g1, g2) in enumerate(pairs):
-                arr1 = np.array(per_group_occ[g1])
-                arr2 = np.array(per_group_occ[g2])
-                pvals = np.ones(n_states)
-                rng2 = np.random.default_rng(settings_snap.permutation_seed)
-                for st in range(n_states):
-                    report(
-                        f"Permutation test on state occupancy: {g1} vs {g2}, "
-                        f"state {st + 1} of {n_states}\u2026",
-                        0.9 + 0.1 * (pi * n_states + st) / n_tests,
-                    )
-                    v1, v2 = arr1[:, st], arr2[:, st]
-                    obs = abs(v1.mean() - v2.mean())
-                    all_v = np.concatenate([v1, v2])
-                    n1 = len(v1)
-                    count = sum(
-                        1 for _ in range(settings_snap.n_permutations)
-                        if abs(
-                            all_v[p := rng2.permutation(len(all_v))][:n1].mean()
-                            - all_v[p][n1:].mean()
-                        ) >= obs
-                    )
-                    # (b + 1) / (m + 1): the observed labeling is one of the
-                    # possible arrangements, and a p-value of exactly 0 is not
-                    # valid (Phipson & Smyth 2010).
-                    pvals[st] = (count + 1) / (settings_snap.n_permutations + 1)
-                pval_occ[(g1, g2)] = pvals
+            # Group layer: a pure function of the per-session occupancy, so
+            # the same call regroups the fit later without fitting again.
+            from abel.services.behavioral_motif_service import hmm_group_stats
+
             hmm_res["session_occupancy"] = occ
-            hmm_res["group_occ_mean"] = group_occ_mean
-            hmm_res["group_occ_sem"] = group_occ_sem
-            hmm_res["pval_occ"] = {str(k): v.tolist() for k, v in pval_occ.items()}
+            hmm_res.update(hmm_group_stats(
+                occ, session_group_map, n_states,
+                int(settings_snap.n_permutations),
+                int(settings_snap.permutation_seed),
+                group_order=group_order,
+                progress_cb=lambda msg, frac: report(msg, 0.9 + 0.1 * frac),
+                state_latency=hmm_res.get("state_latency") or {},
+                correction=pval_correction,
+            ))
             hmm_res["bnames"] = bnames
             hmm_res["bid_to_name"] = bid_to_name
-            hmm_res["session_groups"] = session_group_map
-            hmm_res["groups"] = groups
             hmm_res["session_filter"] = dict(session_filter)
             # Stamped here, from the exact inputs this fit used, so a restored
             # result can tell whether the data has moved under it.
@@ -16237,8 +16355,8 @@ class _BehaviorMotifWidget(QWidget):
                 ax.text(
                     0.5, 0.5,
                     "None of the fitted sessions has a group.\n"
-                    "Assign factor levels in the Summary tab and re-run the HMM,\n"
-                    "or set the split to By session.",
+                    "Set a factor to split in the Group by row above (factor levels\n"
+                    "are assigned in the Summary tab), or set the split to By session.",
                     ha="center", va="center", transform=ax.transAxes,
                     fontsize=gs["axis_fontsize"],
                 )
@@ -16430,14 +16548,30 @@ class _BehaviorMotifWidget(QWidget):
             "time each group spends in each state.",
             "",
         ]
-        pval_occ_raw = result.get("pval_occ", {})
-        for pair_str, pvals_lst in pval_occ_raw.items():
-            pvals = np.array(pvals_lst)
-            lines.append(f"Occupancy permutation test ({pair_str}):")
-            for st in range(n_states):
-                p = float(pvals[st])
-                sig = "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "ns"
-                lines.append(f"  State {st}: p={p:.4f} ({sig})")
+        corr = str(result.get("pval_correction") or "none")
+        corr_lbl = {"holm": "Holm", "fdr_bh": "Benjamini-Hochberg FDR"}.get(corr, "")
+        if corr_lbl and (result.get("pval_occ") or result.get("pval_latency")):
+            lines.append(
+                f"Group tests are {corr_lbl}-corrected within each measure, across "
+                "every pair of groups and every state. Stars use the corrected p."
+            )
+        for title, key in (("Occupancy", "pval_occ"), ("Latency", "pval_latency")):
+            adj_tbl = result.get(key, {}) or {}
+            raw_tbl = result.get(key + "_raw", {}) or {}
+            for pair_str, pvals_lst in adj_tbl.items():
+                raw_lst = raw_tbl.get(pair_str, pvals_lst)
+                lines.append(f"{title} permutation test ({pair_str}):")
+                for st in range(min(n_states, len(pvals_lst))):
+                    p = float(pvals_lst[st]) if pvals_lst[st] is not None else float("nan")
+                    if not np.isfinite(p):
+                        lines.append(
+                            f"  State {st}: not tested (fewer than 2 entering "
+                            "subjects in a group)"
+                        )
+                        continue
+                    sig = "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "ns"
+                    raw_note = f", raw p={float(raw_lst[st]):.4f}" if corr_lbl else ""
+                    lines.append(f"  State {st}: p={p:.4f} ({sig}){raw_note}")
         occ_method = str(result.get("occupancy_method", "viterbi"))
         if occ_method == "posterior":
             lines.append(
@@ -16512,12 +16646,14 @@ class _BehaviorMotifWidget(QWidget):
 
     # ── Cached fit ──────────────────────────────────────────
 
-    def _current_hmm_fingerprint(self) -> str:
+    def _current_hmm_fingerprint(self, legacy_groups: bool = False) -> str:
         """Fingerprint of the data and settings a fit would use right now.
 
         Returns ``""`` when there is nothing to fit, the caller then makes no
         staleness claim either way, rather than reporting a mismatch against an
-        empty dataset.
+        empty dataset.  ``legacy_groups`` hashes the group assignment in as
+        well, the way fits saved before grouping was separated from the fit
+        were stamped.
         """
         if not self._host._raw_bouts:
             return ""
@@ -16534,7 +16670,8 @@ class _BehaviorMotifWidget(QWidget):
                 for sid, evs in sequences.items()
             }
             return hmm_input_fingerprint(
-                sequences, bids, self._settings, self._panel_session_groups(),
+                sequences, bids, self._settings,
+                self._panel_session_groups() if legacy_groups else None,
                 animal_scope=self._host._animal_scope,
             )
         except Exception:
@@ -16555,7 +16692,13 @@ class _BehaviorMotifWidget(QWidget):
         current = self._current_hmm_fingerprint()
         if not current:
             return "unverified"
-        return "current" if current == saved else "stale"
+        if current == saved:
+            return "current"
+        # Older fits hashed the Graphs tab grouping in; one that matches that
+        # way is still the fit of the data loaded now.
+        if self._current_hmm_fingerprint(legacy_groups=True) == saved:
+            return "current"
+        return "stale"
 
     def _hmm_is_stale(self) -> bool:
         """True only when the inputs are known to have changed."""
@@ -16745,6 +16888,7 @@ class _BehaviorMotifWidget(QWidget):
         x = np.arange(n_states)
         width = min(0.80, 0.70 * bar_spacing) / max(len(groups), 1)
         max_bar = 0.0
+        top = np.zeros(n_states)
         for gi, grp in enumerate(groups):
             arr = np.asarray(by_group.get(grp) or [[np.nan] * n_states], dtype=float)
             # A state no animal in this group entered is an all-NaN column;
@@ -16772,6 +16916,7 @@ class _BehaviorMotifWidget(QWidget):
                              "capthick": float(mgs.get("eb_linewidth", 1.0))}
                    if error_style != "None" else {})
             max_bar = max(max_bar, float((means + errs).max()) if n_states else 0.0)
+            top = np.maximum(top, means + (errs if error_style != "None" else 0.0))
             if mgs.get("show_indiv_points", False):
                 for st in range(n_states):
                     overlay_points(ax, x[st] + offset, arr[:, st],
@@ -16782,6 +16927,20 @@ class _BehaviorMotifWidget(QWidget):
                 if n_cens:
                     ax.text(x[st] + offset, 0.0, f"{n_cens}✕",
                             ha="center", va="bottom", fontsize=6, color="#8d3b00")
+
+        # Stars from the corrected latency tests, for the selected comparisons.
+        if mgs.get("show_stats", True):
+            lat_p = self._pval_mat_filtered(
+                {k: np.array(v, dtype=float) for k, v in (result.get("pval_latency") or {}).items()}
+            )
+            for st in range(n_states):
+                ps = [float(v[st]) for v in lat_p.values() if st < len(v) and np.isfinite(v[st])]
+                if ps and min(ps) < 0.05:
+                    pm = min(ps)
+                    sig = "***" if pm < 0.001 else "**" if pm < 0.01 else "*"
+                    ax.text(st, top[st] * 1.04 + 0.02 * max(max_bar, 1e-9), sig,
+                            ha="center", va="bottom", fontsize=10, color="black",
+                            fontweight="bold", zorder=6)
 
         min_dwell = float(result.get("min_dwell_s", 0.0))
         ax.set_xticks(x)
@@ -17037,7 +17196,7 @@ class _BehaviorMotifWidget(QWidget):
                 ev = _pd.DataFrame(ev_rows)
                 lm = self._host._session_label_by_session
                 ev["session_label"] = ev["session_id"].map(lambda x: lm.get(x, x))
-                ev_groups = self._panel_session_groups()
+                ev_groups = self._hmm_session_groups()
                 ev["group"] = ev["session_label"].map(
                     lambda x: ev_groups.get(x, "")
                 )
@@ -17780,7 +17939,7 @@ class _BehaviorMotifWidget(QWidget):
                     r2[f"to_{j}"] = trans_mat[i][j] if trans_mat and i < len(trans_mat) else 0.0
                 rows3.append(r2)
             lm = self._host._session_label_by_session
-            hmm_groups = self._panel_session_groups()
+            hmm_groups = self._hmm_session_groups()
             for sid, fracs in result.get("session_occupancy", {}).items():
                 r3: dict[str, Any] = {"state": -1, "type": "occupancy",
                                        "occupancy_method": str(

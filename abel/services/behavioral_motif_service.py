@@ -181,6 +181,13 @@ class MotifSettings:
     single-bout flickers through a state."""
 
     # -- Session filter -----------------------------------------------------
+    hmm_pval_correction: str = "holm"
+    """Multiple-comparison correction for the HMM group tests: ``holm``,
+    ``fdr_bh`` or ``none``. Applied per measure across every pair and state."""
+    hmm_group_controls: dict[str, str] = field(default_factory=dict)
+    """Factor name -> combine / split / level for the HMM panel's own
+    "Group by" row. Only regroups the per-subject values of a finished fit;
+    it is never an input to the fit itself."""
     session_filter: dict[str, str] = field(default_factory=dict)
     """Factor name -> level. Transition, motif and HMM analyses use only the
     sessions whose level matches for every listed factor (for example
@@ -2550,6 +2557,202 @@ def hmm_result_path(project_root: Path, animal_scope: str = "") -> Path:
     return folder / f"hmm_result_animal_{safe}.json"
 
 
+def occupancy_group_stats(
+    session_occupancy: dict[str, Any],
+    session_groups: dict[str, str],
+    n_states: int,
+    n_permutations: int,
+    permutation_seed: int,
+    group_order: list[str] | None = None,
+    progress_cb: Any = None,
+) -> dict[str, Any]:
+    """Group layer of a finished HMM fit: means, SEMs and pairwise tests.
+
+    A pure function of the per-session occupancy and a session -> group map,
+    so the grouping can be changed after the fit without fitting again.
+    Sessions with no group are left out.  Returns the result keys
+    ``session_groups``, ``groups``, ``group_occ_mean``, ``group_occ_sem`` and
+    ``pval_occ`` (keyed by ``str((g1, g2))``).
+    """
+    per_group: dict[str, list[list[float]]] = {}
+    kept: dict[str, str] = {}
+    for sid, fracs in session_occupancy.items():
+        grp = session_groups.get(sid, "")
+        if grp:
+            per_group.setdefault(grp, []).append([float(v) for v in fracs])
+            kept[sid] = grp
+    order = [g for g in (group_order or []) if g in per_group]
+    groups = order + sorted(g for g in per_group if g not in order)
+    mean: dict[str, list[float]] = {}
+    sem: dict[str, list[float]] = {}
+    for grp in groups:
+        arr = np.array(per_group[grp])
+        mean[grp] = arr.mean(axis=0).tolist()
+        if arr.shape[0] > 1:
+            sem[grp] = (arr.std(axis=0, ddof=1) / np.sqrt(arr.shape[0])).tolist()
+        else:
+            sem[grp] = [0.0] * n_states
+    pairs = list(combinations(groups, 2))
+    n_tests = max(len(pairs) * n_states, 1)
+    pval: dict[str, list[float]] = {}
+    for pi, (g1, g2) in enumerate(pairs):
+        arr1 = np.array(per_group[g1])
+        arr2 = np.array(per_group[g2])
+        pvals = np.ones(n_states)
+        rng = np.random.default_rng(permutation_seed)
+        for st in range(n_states):
+            if progress_cb is not None:
+                progress_cb(
+                    f"Permutation test on state occupancy: {g1} vs {g2}, "
+                    f"state {st + 1} of {n_states}…",
+                    (pi * n_states + st) / n_tests,
+                )
+            v1, v2 = arr1[:, st], arr2[:, st]
+            obs = abs(v1.mean() - v2.mean())
+            all_v = np.concatenate([v1, v2])
+            n1 = len(v1)
+            count = 0
+            for _ in range(n_permutations):
+                shuffled = all_v[rng.permutation(len(all_v))]
+                if abs(shuffled[:n1].mean() - shuffled[n1:].mean()) >= obs:
+                    count += 1
+            # (b + 1) / (m + 1): the observed labeling is one of the possible
+            # arrangements, and a p-value of exactly 0 is not valid
+            # (Phipson & Smyth 2010).
+            pvals[st] = (count + 1) / (n_permutations + 1)
+        pval[str((g1, g2))] = pvals.tolist()
+    return {
+        "session_groups": kept,
+        "groups": groups,
+        "group_occ_mean": mean,
+        "group_occ_sem": sem,
+        "pval_occ": pval,
+    }
+
+
+PVAL_CORRECTIONS = ("holm", "fdr_bh", "none")
+
+
+def adjust_pvalues(pvals: Any, method: str) -> np.ndarray:
+    """Holm or Benjamini-Hochberg adjustment over one family of p-values.
+
+    NaN entries (a test that could not be run) stay NaN and do not count
+    toward the family size.
+    """
+    p = np.asarray(pvals, dtype=float)
+    out = p.copy()
+    ok = np.isfinite(p)
+    m = int(ok.sum())
+    if m == 0 or method not in ("holm", "fdr_bh"):
+        return out
+    vals = p[ok]
+    order = np.argsort(vals)
+    ranked = vals[order]
+    if method == "holm":
+        adj = np.maximum.accumulate(ranked * (m - np.arange(m)))
+    else:
+        adj = np.minimum.accumulate((ranked * m / np.arange(1, m + 1))[::-1])[::-1]
+    res = np.empty(m)
+    res[order] = np.minimum(adj, 1.0)
+    out[ok] = res
+    return out
+
+
+def _adjust_pair_table(table: dict[str, list[float]], method: str) -> dict[str, list[float]]:
+    """Adjust a ``{pair: [p per state]}`` table as one family (pairs x states)."""
+    if not table:
+        return {}
+    keys = list(table)
+    flat = np.concatenate([np.asarray(table[k], dtype=float) for k in keys])
+    adj = adjust_pvalues(flat, method)
+    out: dict[str, list[float]] = {}
+    pos = 0
+    for k in keys:
+        n = len(table[k])
+        out[k] = adj[pos:pos + n].tolist()
+        pos += n
+    return out
+
+
+def latency_group_pvalues(
+    state_latency: dict[str, dict],
+    session_groups: dict[str, str],
+    groups: list[str],
+    n_states: int,
+    n_permutations: int,
+    permutation_seed: int,
+) -> dict[str, list[float]]:
+    """Pairwise permutation tests on latency to enter each state.
+
+    A subject that never entered a state has no latency and is left out of
+    that state's test, as it is left out of the plotted mean.  A state where
+    either group has fewer than two entering subjects gets NaN, not a p-value.
+    """
+    by_group: dict[str, list[list[float]]] = {g: [] for g in groups}
+    for sid, rec in state_latency.items():
+        grp = session_groups.get(sid, "")
+        if grp in by_group:
+            row = [float(v) for v in rec.get("latency_s", [])][:n_states]
+            by_group[grp].append(row + [float("nan")] * (n_states - len(row)))
+    out: dict[str, list[float]] = {}
+    for g1, g2 in combinations(groups, 2):
+        a1 = np.array(by_group[g1], dtype=float).reshape(-1, n_states)
+        a2 = np.array(by_group[g2], dtype=float).reshape(-1, n_states)
+        rng = np.random.default_rng(permutation_seed)
+        pvals = np.full(n_states, np.nan)
+        for st in range(n_states):
+            v1 = a1[np.isfinite(a1[:, st]), st]
+            v2 = a2[np.isfinite(a2[:, st]), st]
+            if len(v1) < 2 or len(v2) < 2:
+                continue
+            obs = abs(v1.mean() - v2.mean())
+            all_v = np.concatenate([v1, v2])
+            n1 = len(v1)
+            count = 0
+            for _ in range(n_permutations):
+                shuffled = all_v[rng.permutation(len(all_v))]
+                if abs(shuffled[:n1].mean() - shuffled[n1:].mean()) >= obs:
+                    count += 1
+            pvals[st] = (count + 1) / (n_permutations + 1)
+        out[str((g1, g2))] = pvals.tolist()
+    return out
+
+
+def hmm_group_stats(
+    session_occupancy: dict[str, Any],
+    session_groups: dict[str, str],
+    n_states: int,
+    n_permutations: int,
+    permutation_seed: int,
+    group_order: list[str] | None = None,
+    progress_cb: Any = None,
+    state_latency: dict[str, dict] | None = None,
+    correction: str = "holm",
+) -> dict[str, Any]:
+    """Whole group layer of a fit: occupancy and latency tests, corrected.
+
+    ``pval_occ`` / ``pval_latency`` hold the adjusted p-values the figures
+    star; the unadjusted ones stay available as ``pval_occ_raw`` /
+    ``pval_latency_raw``.  Each measure is one family: every pair times every
+    state.
+    """
+    method = correction if correction in PVAL_CORRECTIONS else "holm"
+    out = occupancy_group_stats(
+        session_occupancy, session_groups, n_states, n_permutations,
+        permutation_seed, group_order=group_order, progress_cb=progress_cb,
+    )
+    out["pval_occ_raw"] = out["pval_occ"]
+    out["pval_occ"] = _adjust_pair_table(out["pval_occ_raw"], method)
+    lat_raw = latency_group_pvalues(
+        state_latency or {}, out["session_groups"], out["groups"], n_states,
+        n_permutations, permutation_seed,
+    ) if state_latency else {}
+    out["pval_latency_raw"] = lat_raw
+    out["pval_latency"] = _adjust_pair_table(lat_raw, method)
+    out["pval_correction"] = method
+    return out
+
+
 def hmm_input_fingerprint(
     sequences: dict[str, list[tuple[float, float, str]]],
     behavior_ids: list[str],
@@ -2560,8 +2763,9 @@ def hmm_input_fingerprint(
     """Hash of everything a fit depends on.
 
     Covers the behaviors in the fit, the sessions and their bout structure, the
-    fit settings, the group assignment (which the permutation tests use) and
-    the analyzed animal of a multi-animal project.
+    fit settings and the analyzed animal of a multi-animal project.  The group
+    assignment is not an input to the fit, so callers leave ``session_groups``
+    out; it is accepted only to recognize fits saved when it was hashed in.
     Bout *times* are included at 3 decimals, so re-running temporal refinement
     and getting different bouts invalidates the cache even when the counts
     happen to match.
