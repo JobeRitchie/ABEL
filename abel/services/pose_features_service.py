@@ -226,7 +226,7 @@ class PoseFeaturesService:
             pose,
             likelihood_threshold=preset.likelihood_threshold,
             interpolate=preset.interpolate_dropouts,
-            smoothing_window=preset.smoothing_window,
+            smoothing_window=preset.smoothing_window_frames(),
         )
 
         result.n_frames = pose.n_frames

@@ -499,7 +499,7 @@ def render_preview_frames(
     cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
 
     label_smooth = (
-        f"Smoothed  (w={smoothing.smoothing_window}fr, t={smoothing.likelihood_threshold:.2f})"
+        f"Smoothed  (w={smoothing.smoothing_window_s:.3g}s, t={smoothing.likelihood_threshold:.2f})"
     )
 
     output_frames: list[np.ndarray] = []
@@ -847,11 +847,11 @@ class SmoothingPreviewDialog(QDialog):
 
     def _refresh_settings_label(self) -> None:
         s = self._get_smoothing()
-        interp = f"yes (max gap {s.interpolate_max_gap} fr)" if s.interpolate_dropouts else "no"
+        interp = f"yes (max gap {s.interpolate_max_gap_s:.2g} s)" if s.interpolate_dropouts else "no"
         radius = self._get_local_radius()
         self._settings_label.setText(
             f"<b>Current video settings:</b> "
-            f"Smoothing: <b>{s.smoothing_window} frames</b>   |   "
+            f"Smoothing: <b>{s.smoothing_window_s:.3g} s</b>   |   "
             f"Likelihood: <b>{s.likelihood_threshold:.2f}</b>   |   "
             f"Interpolate: <b>{interp}</b>   |   "
             f"Local radius: <b>{radius} px</b> ({2 * radius}\u00d7{2 * radius} px windows)   |   "
@@ -933,15 +933,19 @@ class SmoothingPreviewDialog(QDialog):
         _cancel = self._cancel_flag
 
         def _work() -> PreviewResult:
+            # The smoothing settings are in seconds; the video's own frame
+            # rate sets how many frames they cover, as in extraction.
+            fps_source = 30.0
+            try:
+                import cv2  # noqa: PLC0415
+                _fps_probe = cv2.VideoCapture(str(video_path))
+                fps_source = _fps_probe.get(cv2.CAP_PROP_FPS) or 30.0
+                _fps_probe.release()
+            except Exception:
+                pass
+
             def _clean(p):
-                return _pose_svc.clean_pose(
-                    p,
-                    likelihood_threshold=smoothing.likelihood_threshold,
-                    interpolate=smoothing.interpolate_dropouts,
-                    interpolate_max_gap=smoothing.interpolate_max_gap,
-                    smoothing_window=smoothing.smoothing_window,
-                    absence_max_fill_frames=smoothing.absence_max_fill_frames,
-                )
+                return _pose_svc.clean_pose(p, **smoothing.clean_kwargs(fps_source))
 
             # Load every tracked individual; the first is the primary animal
             # (drives the traces/MOG2) and the rest are overlaid as extras.
@@ -953,12 +957,11 @@ class SmoothingPreviewDialog(QDialog):
             extra_smooth = [_clean(p) for p in extra_raw]
 
             # Determine start frame using a random 10 s window
-            fps_source = 30.0
             total_vid_frames = raw_pose.n_frames
             try:
                 import cv2  # noqa: PLC0415
                 cap_probe = cv2.VideoCapture(str(video_path))
-                fps_source = cap_probe.get(cv2.CAP_PROP_FPS) or 30.0
+                fps_source = cap_probe.get(cv2.CAP_PROP_FPS) or fps_source
                 total_vid_frames = min(
                     raw_pose.n_frames,
                     int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT) or raw_pose.n_frames),

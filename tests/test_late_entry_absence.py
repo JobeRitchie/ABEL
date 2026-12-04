@@ -71,7 +71,7 @@ def test_absence_mask_boundary_is_strictly_greater_than_the_bound() -> None:
 
 
 def test_settings_carry_the_bound_through_load_and_clean() -> None:
-    assert PoseSmoothingSettings().absence_max_fill_frames == 30
+    assert PoseSmoothingSettings().absence_max_fill_frames(30.0) == 30
 
 
 def test_absent_partner_does_not_fabricate_social_contact() -> None:

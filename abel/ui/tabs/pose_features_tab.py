@@ -360,11 +360,18 @@ class PoseFeaturesTab(QWidget):
         self._p_interp = QCheckBox("Interpolate short pose dropouts")
         self._p_interp.setChecked(True)
 
-        self._p_smooth = QSpinBox()
-        self._p_smooth.setRange(1, 31)
-        self._p_smooth.setSuffix(" frames")
-        self._p_smooth.setValue(3)
-        self._p_smooth.setToolTip("Rolling-mean smoothing width applied after interpolation")
+        self._p_smooth = QDoubleSpinBox()
+        self._p_smooth.setRange(0.0, 2.0)
+        self._p_smooth.setDecimals(3)
+        self._p_smooth.setSingleStep(0.033)
+        self._p_smooth.setSuffix(" s")
+        self._p_smooth.setValue(0.1)
+        self._p_smooth.setToolTip(
+            "Rolling-mean smoothing width in seconds, applied after interpolation.\n"
+            "Each video uses the number of frames this covers at its own frame\n"
+            "rate (0.167 s is 5 frames at 30 fps), so videos recorded at different\n"
+            "rates are smoothed alike. 0 turns smoothing off."
+        )
 
         self._p_roi_mask = QCheckBox("Ignore keypoints outside the ROIs")
         self._p_roi_mask.setChecked(False)
@@ -950,7 +957,7 @@ class PoseFeaturesTab(QWidget):
                 "source_fps": round(self._p_fps.value(), 4),
                 "likelihood_threshold": round(self._p_likelihood.value(), 4),
                 "interpolate_dropouts": self._p_interp.isChecked(),
-                "smoothing_window": self._p_smooth.value(),
+                "smoothing_window_s": round(self._p_smooth.value(), 4),
                 "roi_keypoint_mask": self._p_roi_mask.isChecked(),
                 "use_video_features": self._p_use_video.isChecked(),
                 "use_r3d_features": self._p_use_r3d.isChecked(),
@@ -958,6 +965,8 @@ class PoseFeaturesTab(QWidget):
                 "advanced_roi_features": self._p_advanced_roi.isChecked(),
                 "auto_refresh_clips": self._auto_refresh_clips.isChecked(),
             }
+            # Replaced by smoothing_window_s (seconds) in 0.38.
+            raw[self._SETTINGS_KEY].pop("smoothing_window", None)
             write_yaml(path, raw)
         except Exception:
             logger.debug("Failed to save extraction settings", exc_info=True)
@@ -1037,7 +1046,7 @@ class PoseFeaturesTab(QWidget):
             self._p_fps.setValue(float(cfg.get("source_fps", 30.0)))
             self._p_likelihood.setValue(float(cfg.get("likelihood_threshold", 0.2)))
             self._p_interp.setChecked(bool(cfg.get("interpolate_dropouts", True)))
-            self._p_smooth.setValue(int(cfg.get("smoothing_window", 3)))
+            self._p_smooth.setValue(self._saved_smoothing_window_s(cfg))
             self._p_roi_mask.setChecked(bool(cfg.get("roi_keypoint_mask", False)))
             self._p_use_video.setChecked(bool(cfg.get("use_video_features", False)))
             self._p_use_r3d.setChecked(bool(cfg.get("use_r3d_features", True)))
@@ -1353,6 +1362,8 @@ class PoseFeaturesTab(QWidget):
         raw_smooth = max(3, min(15, win_frames // 8 * 2 + 1))
         # Ensure it is odd
         rec_smooth = raw_smooth if raw_smooth % 2 == 1 else raw_smooth + 1
+        # The setting is stored in seconds so it means the same at every frame rate.
+        rec_smooth_s = round(rec_smooth / max(1e-9, float(working_fps)), 3)
 
         # ── Build explanation ───────────────────────────────────────────
         lines: list[str] = ["<b>Recommended settings based on your project:</b><br><br>"]
@@ -1394,7 +1405,7 @@ class PoseFeaturesTab(QWidget):
             )
 
         lines.append(
-            f"<b>Smoothing ({rec_smooth} frames):</b> "
+            f"<b>Smoothing ({rec_smooth_s:g} s, {rec_smooth} frames at {working_fps:g} fps):</b> "
             f"~1 frame per 8 window-frames, kept at an odd value for a symmetric kernel. "
             "Larger windows benefit from more smoothing to suppress single-frame jitter.<br><br>"
         )
@@ -1404,7 +1415,7 @@ class PoseFeaturesTab(QWidget):
             f"&nbsp;&nbsp;Window duration: <b>{rec_window:.2f} s</b><br>"
             f"&nbsp;&nbsp;Stride: <b>{rec_stride:.2f} s</b><br>"
             f"&nbsp;&nbsp;Source FPS: <b>{working_fps:.2f} fps</b><br>"
-            f"&nbsp;&nbsp;Smoothing window: <b>{rec_smooth} frames</b><br>"
+            f"&nbsp;&nbsp;Smoothing window: <b>{rec_smooth_s:g} s</b><br>"
         )
 
         # ── Dialog ──────────────────────────────────────────────────────
@@ -1433,15 +1444,31 @@ class PoseFeaturesTab(QWidget):
             self._p_stride.setValue(rec_stride)
             if detected_fps is not None:
                 self._p_fps.setValue(working_fps)
-            self._p_smooth.setValue(rec_smooth)
+            self._p_smooth.setValue(rec_smooth_s)
             self._append_log(
                 f"Settings updated from suggestion: window={rec_window}s, "
-                f"stride={rec_stride}s, smooth={rec_smooth} frames."
+                f"stride={rec_stride}s, smooth={rec_smooth_s:g}s."
             )
 
     # ------------------------------------------------------------------
     # Preset handling
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _saved_smoothing_window_s(cfg: dict) -> float:
+        """Smoothing width in seconds from a saved ``feature_extraction`` block.
+
+        Projects saved before 0.38 stored a frame count (``smoothing_window``).
+        Reading it through the settings model converts it the same way
+        extraction does, so the control shows what is actually applied.
+        """
+        keys = {k: cfg[k] for k in ("smoothing_window_s", "smoothing_window") if cfg.get(k) is not None}
+        if not keys:
+            return 0.1
+        try:
+            return float(PoseSmoothingSettings(**keys).smoothing_window_s)
+        except Exception:
+            return 0.1
 
     def _on_preset_changed(self, idx: int) -> None:
         preset: PoseFeaturePreset | None = self._preset_combo.itemData(idx)
@@ -1453,7 +1480,7 @@ class PoseFeaturesTab(QWidget):
         self._p_fps.setValue(preset.source_fps)
         self._p_likelihood.setValue(preset.likelihood_threshold)
         self._p_interp.setChecked(preset.interpolate_dropouts)
-        self._p_smooth.setValue(preset.smoothing_window)
+        self._p_smooth.setValue(preset.smoothing_window_s)
 
     def _current_params_as_preset(self) -> PoseFeaturePreset:
         return PoseFeaturePreset(
@@ -1464,7 +1491,7 @@ class PoseFeaturesTab(QWidget):
             source_fps=self._p_fps.value(),
             likelihood_threshold=self._p_likelihood.value(),
             interpolate_dropouts=self._p_interp.isChecked(),
-            smoothing_window=self._p_smooth.value(),
+            smoothing_window_s=self._p_smooth.value(),
         )
 
     def _save_preset(self) -> None:
@@ -1980,7 +2007,7 @@ class PoseFeaturesTab(QWidget):
         return PoseSmoothingSettings(
             likelihood_threshold=self._p_likelihood.value(),
             interpolate_dropouts=self._p_interp.isChecked(),
-            smoothing_window=self._p_smooth.value(),
+            smoothing_window_s=self._p_smooth.value(),
         )
 
     def _open_smoothing_preview(self) -> None:

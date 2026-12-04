@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -140,6 +141,10 @@ class ImportNameSettings(BaseModel):
     session_group_index: int = 1
 
 
+LEGACY_SMOOTHING_FPS = 30.0
+"""Frame rate the old frame-count smoothing settings are read at."""
+
+
 class PoseSmoothingSettings(BaseModel):
     """Temporal smoothing applied to DLC tracking data when pose files are loaded."""
 
@@ -149,20 +154,20 @@ class PoseSmoothingSettings(BaseModel):
     interpolate_dropouts: bool = True
     """Fill short gaps in tracking with linear interpolation."""
 
-    interpolate_max_gap: int = 10
-    """Maximum consecutive missing frames to interpolate across."""
+    interpolate_max_gap_s: float = 10 / LEGACY_SMOOTHING_FPS
+    """Longest tracking gap, in seconds, to interpolate across."""
 
-    smoothing_window: int = 5
-    """Odd number of frames for centered rolling-average smoothing (1 = no smoothing)."""
+    smoothing_window_s: float = 5 / LEGACY_SMOOTHING_FPS
+    """Width in seconds of the centered rolling-average smoothing (0 = none)."""
 
-    absence_max_fill_frames: int = 30
-    """Longest run of undetected frames still filled with the nearest known pose.
+    absence_max_fill_s: float = 30 / LEGACY_SMOOTHING_FPS
+    """Longest undetected stretch, in seconds, still filled with the nearest known pose.
 
     Anything longer is treated as the animal being *absent* and left as NaN
     rather than being back-filled with its first (or last) detected pose.  This
     is what keeps an animal that enters the arena part-way through a session
-    from appearing as a frozen phantom sitting at its entry point from frame 0
-   , a phantom that also fabricates social contact for the animals that were
+    from appearing as a frozen phantom sitting at its entry point from frame 0,
+    a phantom that also fabricates social contact for the animals that were
     already there.  0 disables the bound (fill everything, the pre-0.22 behavior).
     """
 
@@ -180,9 +185,79 @@ class PoseSmoothingSettings(BaseModel):
     # The Pose & Features tab edits these and saves them to ``project.yaml``
     # under ``feature_extraction``.
     PROJECT_KEYS: ClassVar[tuple[str, ...]] = (
-        "likelihood_threshold", "interpolate_dropouts", "smoothing_window",
-        "roi_keypoint_mask", "roi_mask_margin_px",
+        "likelihood_threshold", "interpolate_dropouts", "smoothing_window_s",
+        "smoothing_window", "roi_keypoint_mask", "roi_mask_margin_px",
     )
+
+    # Settings saved before 0.38 were frame counts.  They were tuned at 30 fps,
+    # so each converts to the seconds it covered at 30 fps: a 30 fps project
+    # keeps exactly the frames it had, and other rates get the same seconds.
+    _LEGACY_FRAME_KEYS: ClassVar[dict[str, str]] = {
+        "smoothing_window": "smoothing_window_s",
+        "interpolate_max_gap": "interpolate_max_gap_s",
+        "absence_max_fill_frames": "absence_max_fill_s",
+    }
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_frames(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for old, new in cls._LEGACY_FRAME_KEYS.items():
+            if old not in out:
+                continue
+            frames = out.pop(old)
+            if new in out or frames is None:
+                continue
+            frames = float(frames)
+            if old == "smoothing_window" and frames <= 1:
+                frames = 0.0  # a 1-frame window meant "no smoothing"
+            out[new] = max(0.0, frames) / LEGACY_SMOOTHING_FPS
+        return out
+
+    @staticmethod
+    def _to_frames(seconds: float, fps: float | None) -> int:
+        rate = float(fps) if fps and float(fps) > 0 else LEGACY_SMOOTHING_FPS
+        # Half-up rounding; the epsilon keeps 5/30 s * 30 fps at 5, not 4.999.
+        return int(math.floor(max(0.0, float(seconds)) * rate + 0.5 + 1e-9))
+
+    def smoothing_window_frames(self, fps: float | None) -> int:
+        """Rolling-average width in frames at *fps* (1 = no smoothing)."""
+        return max(1, self._to_frames(self.smoothing_window_s, fps))
+
+    def interpolate_max_gap_frames(self, fps: float | None) -> int:
+        """Longest gap to interpolate, in frames at *fps*."""
+        frames = self._to_frames(self.interpolate_max_gap_s, fps)
+        return max(1, frames) if self.interpolate_max_gap_s > 0 else 0
+
+    def absence_max_fill_frames(self, fps: float | None) -> int:
+        """Longest dropout still filled, in frames at *fps* (0 = no bound)."""
+        frames = self._to_frames(self.absence_max_fill_s, fps)
+        return max(1, frames) if self.absence_max_fill_s > 0 else 0
+
+    def clean_kwargs(self, fps: float | None) -> dict[str, Any]:
+        """Keyword arguments for ``PoseProcessingService.clean_pose`` at *fps*.
+
+        The settings are in seconds and ``clean_pose`` works in frames, so every
+        session is cleaned over the same stretch of real time whatever its
+        frame rate.  An unknown fps (None or 0) is treated as 30.
+        """
+        return {
+            "likelihood_threshold": self.likelihood_threshold,
+            "interpolate": self.interpolate_dropouts,
+            "interpolate_max_gap": self.interpolate_max_gap_frames(fps),
+            "smoothing_window": self.smoothing_window_frames(fps),
+            "absence_max_fill_frames": self.absence_max_fill_frames(fps),
+        }
+
+    def frames_signature(self, fps: float | None) -> tuple[int, int, int]:
+        """``(window, max gap, absence fill)`` in frames at *fps*."""
+        return (
+            self.smoothing_window_frames(fps),
+            self.interpolate_max_gap_frames(fps),
+            self.absence_max_fill_frames(fps),
+        )
 
     @classmethod
     def load_from_project(cls, project_root: "Path") -> "PoseSmoothingSettings":
@@ -206,13 +281,28 @@ class PoseSmoothingSettings(BaseModel):
 
         Every cache built before extraction honored these settings was built
         at the defaults, so an empty dict keeps those caches valid and only a
-        real change forces a rebuild.
+        real change forces a rebuild.  A duration that is a whole number of
+        frames at 30 fps is written under its old frame-count key, so caches
+        built when the settings were stored in frames stay valid too.
         """
         default = type(self)()
-        return {
-            k: getattr(self, k) for k in type(self).model_fields
-            if getattr(self, k) != getattr(default, k)
-        }
+        legacy_names = {new: old for old, new in self._LEGACY_FRAME_KEYS.items()}
+        out: dict[str, Any] = {}
+        for key in type(self).model_fields:
+            value = getattr(self, key)
+            if value == getattr(default, key):
+                continue
+            old = legacy_names.get(key)
+            if old is not None:
+                frames = float(value) * LEGACY_SMOOTHING_FPS
+                if abs(frames - round(frames)) < 0.05:
+                    if int(round(frames)) == int(round(getattr(default, key) * LEGACY_SMOOTHING_FPS)):
+                        continue
+                    whole = int(round(frames))
+                    out[old] = 1 if (old == "smoothing_window" and whole == 0) else whole
+                    continue
+            out[key] = value
+        return out
 
 
 class BehaviorModelConfig(BaseModel):
@@ -472,7 +562,28 @@ class PoseFeaturePreset(BaseModel):
     source_fps: float = 30.0
     likelihood_threshold: float = 0.2
     interpolate_dropouts: bool = True
-    smoothing_window: int = 3
+    smoothing_window_s: float = 3 / LEGACY_SMOOTHING_FPS
+    """Rolling-average width in seconds (0 = none), applied at ``source_fps``."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_frames(cls, data: Any) -> Any:
+        # Presets saved before 0.38 stored the window in frames, tuned at 30 fps.
+        if isinstance(data, dict) and "smoothing_window" in data:
+            data = dict(data)
+            frames = data.pop("smoothing_window")
+            if "smoothing_window_s" not in data and frames is not None:
+                frames = float(frames)
+                data["smoothing_window_s"] = (
+                    0.0 if frames <= 1 else frames / LEGACY_SMOOTHING_FPS
+                )
+        return data
+
+    def smoothing_window_frames(self, fps: float | None = None) -> int:
+        """Rolling-average width in frames at *fps* (default ``source_fps``)."""
+        return PoseSmoothingSettings(
+            smoothing_window_s=self.smoothing_window_s
+        ).smoothing_window_frames(fps or self.source_fps)
 
 
 class SessionFeatureSummary(BaseModel):

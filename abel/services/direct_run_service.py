@@ -350,6 +350,7 @@ class DirectRunService:
                     )
                     pose_data = self._pose.load_and_clean(
                         pp, settings=settings, keypoint_aliases=keypoint_aliases, keep_zones=keep_zones,
+                        fps=fps_by_session.get(str(s.session_id), 30.0),
                     )
                     df = pd.DataFrame({
                         "centroid_x": pose_data.centroid_x,
@@ -444,6 +445,7 @@ class DirectRunService:
                             session_id=sid,
                             config=ctx_cfg,
                             keypoint_aliases=keypoint_aliases,
+                            fps=fps_by_session.get(sid, 30.0),
                         )
                     except Exception as exc:
                         _fail("context_features", sid, exc)

@@ -7,10 +7,17 @@ entry here and update ``VERSION_DATE`` to that release's date.
 from __future__ import annotations
 
 # Date of the current ``abel.__version__`` release.
-VERSION_DATE = "December 1, 2026"
+VERSION_DATE = "December 4, 2026"
 
 # (version, date, [bullet lines]), newest first.
 CHANGELOG: list[tuple[str, str, list[str]]] = [
+    ("0.38.0", "December 4, 2026", [
+        'Changed: pose smoothing is now set in seconds, not frames. Each video uses the number of frames that covers the same time at its own frame rate. Before, a 5-frame window was 0.17 s at 30 fps but 0.83 s at 6 fps, which shortened path length and lowered distance and speed in low frame rate videos.',
+        'Changed: the gap interpolation limit and the absence limit are also held in seconds and converted at each video\'s frame rate.',
+        'Old projects convert on load. A 30 fps project gives the same results as before and keeps its feature caches. A project with videos at other frame rates rebuilds its pose and context features once, and its distance and speed values change.',
+        'The ABELposition.csv export for TRACY, Direct Use, the smoothing preview and the feature demo all use the same per-video conversion.',
+        'The Smoothing window box on the Pose & Features tab is now in seconds. Suggested settings, the preview labels and the methods write-up report seconds too.',
+    ]),
     ("0.37.0", "December 1, 2026", [
         'New: Group by row in HMM Analysis. For each factor choose combine, split, or one level. Changing it regroups the finished fit at once. The HMM is not run again and the fit is no longer marked stale when groups change.',
         'New: Correction setting for the HMM group tests. Choose Holm (default), FDR, or none. It applies across every pair of groups and every state. View HMM Stats lists corrected and raw p-values.',

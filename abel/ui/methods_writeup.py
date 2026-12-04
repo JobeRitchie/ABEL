@@ -676,23 +676,30 @@ def _r_pose(f: dict[str, Any]) -> str:
             f"points below a tracking likelihood of "
             f"{float(sm['likelihood_threshold']):g} were discarded"
         )
-    if sm.get("interpolate_dropouts"):
+    # Durations are in seconds, applied at each video's own frame rate.  A
+    # record from before 0.38 holds frame counts, which the model converts.
+    try:
+        from abel.models.schemas import PoseSmoothingSettings  # noqa: PLC0415
+        _known = set(PoseSmoothingSettings.model_fields) | set(PoseSmoothingSettings._LEGACY_FRAME_KEYS)
+        _sm = PoseSmoothingSettings(**{k: v for k, v in sm.items() if k in _known and v is not None})
+    except Exception:
+        _sm = None
+    if sm.get("interpolate_dropouts") and _sm is not None:
         bits.append(
-            f"gaps of up to {int(sm.get('interpolate_max_gap') or 0)} frames were "
+            f"gaps of up to {_sm.interpolate_max_gap_s:.2g} s were "
             f"linearly interpolated"
         )
-    # A 1-frame window is no smoothing at all.
-    if int(sm.get("smoothing_window") or 0) > 1:
+    if _sm is not None and _sm.smoothing_window_s > 0:
         bits.append(
-            f"and coordinates were smoothed with a {int(sm['smoothing_window'])}-frame "
+            f"and coordinates were smoothed with a {_sm.smoothing_window_s:.2g} s "
             f"rolling window"
         )
     if bits:
         parts.append("Before feature extraction, " + ", ".join(bits) + ".")
-    _absence = int(sm.get("absence_max_fill_frames") or 0)
+    _absence = _sm.absence_max_fill_s if _sm is not None else 0.0
     if _absence > 0:
         parts.append(
-            f"Animals undetected for more than {_absence} consecutive frames were "
+            f"Animals undetected for more than {_absence:.2g} s were "
             "treated as absent rather than held at their last known pose, and "
             "analysis windows containing any frame in which the animal was absent "
             "were excluded."

@@ -59,14 +59,6 @@ def export_feature_demo(
     _emit("Loading + cleaning pose…", 0.02)
     pose_svc = PoseProcessingService()
     raw_pose = pose_svc.load(Path(pose_path))
-    smooth_pose = pose_svc.clean_pose(
-        raw_pose,
-        likelihood_threshold=smoothing.likelihood_threshold,
-        interpolate=smoothing.interpolate_dropouts,
-        interpolate_max_gap=smoothing.interpolate_max_gap,
-        smoothing_window=smoothing.smoothing_window,
-        absence_max_fill_frames=smoothing.absence_max_fill_frames,
-    )
 
     # Probe fps + total frames so the clip window is valid.
     fps_source = 30.0
@@ -79,6 +71,9 @@ def export_feature_demo(
             int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or raw_pose.n_frames),
         )
     cap.release()
+
+    # Smoothing settings are in seconds; the video's frame rate sets the frames.
+    smooth_pose = pose_svc.clean_pose(raw_pose, **smoothing.clean_kwargs(fps_source))
 
     n_frames = min(int(fps_source * duration_sec), total)
     if n_frames <= 0:

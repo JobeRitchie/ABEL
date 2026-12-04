@@ -303,7 +303,28 @@ class FeaturePrepService:
         caches stay valid and only a real change triggers a rebuild.
         """
         from abel.models.schemas import PoseSmoothingSettings  # noqa: PLC0415
-        return PoseSmoothingSettings.load_from_project(project_root).cache_signature()
+        from abel.utils.session_fps import reference_fps, session_fps_scales  # noqa: PLC0415
+
+        settings = PoseSmoothingSettings.load_from_project(project_root)
+        sig = settings.cache_signature()
+        # The settings are durations, turned into frames at each session's fps.
+        # Caches built while they were frame counts used the 30 fps frame
+        # counts for every session, so they are stale only for a session whose
+        # rate now gives different counts.  A 30 fps project adds nothing here.
+        try:
+            ref = reference_fps(project_root)
+            rates = {ref, *(ref * scale for scale in session_fps_scales(project_root).values())}
+            legacy = settings.frames_signature(None)
+            by_fps = {
+                f"{fps:g}": list(settings.frames_signature(fps))
+                for fps in sorted(rates)
+                if settings.frames_signature(fps) != legacy
+            }
+        except Exception:
+            by_fps = {}
+        if by_fps:
+            sig["frames_by_fps"] = by_fps
+        return sig
 
     @classmethod
     def _context_signature(
@@ -1093,6 +1114,7 @@ class FeaturePrepService:
                         identity_corrections=list(job.identity_corrections or []),
                         cancel_check=check_cancel,
                         use_chunk_processes=use_chunk_processes,
+                        fps=job.fps,
                     )
                 else:
                     ContextFeatureService().compute_frame_context(
@@ -1109,6 +1131,7 @@ class FeaturePrepService:
                         keypoint_aliases=aliases,
                         cancel_check=check_cancel,
                         use_chunk_processes=use_chunk_processes,
+                        fps=job.fps,
                     )
             return str(job.session_id)
 

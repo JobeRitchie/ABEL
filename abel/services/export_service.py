@@ -817,13 +817,25 @@ class ExportService:
                 out.warnings.append(f"[{session_id}] pose file not found, skipped.")
                 continue
 
+            fps = self._session_video_fps(manifest, session_id, video_by_id)
+            if not fps or fps <= 0:
+                out.warnings.append(
+                    f"[{session_id}] video frame rate unknown, skipped "
+                    f"(TRACY needs the frame rate to place the track on the signal)."
+                )
+                continue
+
             try:
                 keep_zones = self._pose.roi_keep_zones(
                     self._project_root,
                     f"{(session.subject_id or session_id).strip()}::{session_id}",
                     smoothing,
                 )
-                pose = self._pose.load_and_clean(pose_path, smoothing, keep_zones=keep_zones)
+                # The smoothing settings are in seconds, so the session's own
+                # frame rate sets how many frames they cover.
+                pose = self._pose.load_and_clean(
+                    pose_path, smoothing, keep_zones=keep_zones, fps=fps,
+                )
             except Exception as exc:
                 out.warnings.append(f"[{session_id}] failed to load pose: {exc}")
                 continue
@@ -840,14 +852,6 @@ class ExportService:
             else:
                 x_vals = np.asarray(pose.centroid_x, dtype=float)
                 y_vals = np.asarray(pose.centroid_y, dtype=float)
-
-            fps = self._session_video_fps(manifest, session_id, video_by_id)
-            if not fps or fps <= 0:
-                out.warnings.append(
-                    f"[{session_id}] video frame rate unknown, skipped "
-                    f"(TRACY needs the frame rate to place the track on the signal)."
-                )
-                continue
 
             n_frames = int(len(x_vals))
             if n_frames == 0:

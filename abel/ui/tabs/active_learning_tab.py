@@ -6879,6 +6879,7 @@ class ActiveLearningTab(QWidget):
                         keypoint_aliases=kp_aliases,
                         cancel_check=_check_cancel,
                         use_chunk_processes=use_chunk_processes,
+                        fps=fps,
                     )
                 return job_index, session_id, self._cancel_flag.clock() - step_started
 

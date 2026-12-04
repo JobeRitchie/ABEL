@@ -26,9 +26,9 @@ class _Captured(Exception):
 def test_load_from_project_reads_tab_values(tmp_path: Path) -> None:
     _write_project(tmp_path, smoothing_window=1, likelihood_threshold=0.4, interpolate_dropouts=False)
     s = PoseSmoothingSettings.load_from_project(tmp_path)
-    assert (s.smoothing_window, s.likelihood_threshold, s.interpolate_dropouts) == (1, 0.4, False)
+    assert (s.smoothing_window_frames(30.0), s.likelihood_threshold, s.interpolate_dropouts) == (1, 0.4, False)
     # Settings the tab does not edit keep their defaults.
-    assert s.absence_max_fill_frames == PoseSmoothingSettings().absence_max_fill_frames
+    assert s.absence_max_fill_s == PoseSmoothingSettings().absence_max_fill_s
 
 
 def test_load_from_project_defaults_without_block(tmp_path: Path) -> None:
@@ -64,12 +64,12 @@ def test_extraction_uses_project_smoothing(tmp_path: Path, monkeypatch, multi: b
 
     with pytest.raises(_Captured):
         call(**common)
-    assert seen[-1].smoothing_window == 1
+    assert seen[-1].smoothing_window_frames(30.0) == 1
 
     # An explicit value (batch inference in a scratch folder) wins.
     with pytest.raises(_Captured):
         call(smoothing=PoseSmoothingSettings(smoothing_window=7), **common)
-    assert seen[-1].smoothing_window == 7
+    assert seen[-1].smoothing_window_frames(30.0) == 7
 
 
 def test_default_smoothing_keeps_existing_signature(tmp_path: Path) -> None:

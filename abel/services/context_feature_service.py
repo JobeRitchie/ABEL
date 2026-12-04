@@ -1281,6 +1281,7 @@ class ContextFeatureService:
         smoothing: "PoseSmoothingSettings | None" = None,
         cancel_check: "Callable[[], None] | None" = None,
         use_chunk_processes: bool = False,
+        fps: float | None = None,
     ) -> pd.DataFrame:
         """Compute per-frame context features, optionally across parallel frame chunks.
 
@@ -1323,7 +1324,7 @@ class ContextFeatureService:
         if individual_id is not None:
             _multi = self._pose.load_and_clean_multi(
                 pose_path, settings=smoothing, keypoint_aliases=keypoint_aliases,
-                identity_corrections=identity_corrections,
+                identity_corrections=identity_corrections, fps=fps,
             )
             pose = _multi.per_individual.get(individual_id)
             if pose is None:
@@ -1759,6 +1760,7 @@ class ContextFeatureService:
         smoothing: "PoseSmoothingSettings | None" = None,
         cancel_check: "Callable[[], None] | None" = None,
         use_chunk_processes: bool = False,
+        fps: float | None = None,
     ) -> pd.DataFrame:
         """Multi-animal context: compute per-individual context and write one
         combined per-session parquet whose ``animal_id`` matches the per-individual
@@ -1788,6 +1790,7 @@ class ContextFeatureService:
                 smoothing=smoothing,
                 cancel_check=cancel_check,
                 use_chunk_processes=use_chunk_processes,
+                fps=fps,
             )
             parts.append(d)
 

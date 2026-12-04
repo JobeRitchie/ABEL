@@ -387,6 +387,7 @@ class PoseProcessingService:
         settings: "PoseSmoothingSettings | None" = None,
         keypoint_aliases: "dict[str, str] | None" = None,
         identity_corrections: "list[dict] | None" = None,
+        fps: float | None = None,
     ) -> MultiAnimalPoseData:
         """Multi-animal counterpart of :meth:`load_and_clean`.
 
@@ -398,14 +399,7 @@ class PoseProcessingService:
         s = settings or _S()
         multi = self.load_multi(path, keypoint_aliases=keypoint_aliases)
         cleaned = {
-            ind: self.clean_pose(
-                pose,
-                likelihood_threshold=s.likelihood_threshold,
-                interpolate=s.interpolate_dropouts,
-                interpolate_max_gap=s.interpolate_max_gap,
-                smoothing_window=s.smoothing_window,
-                absence_max_fill_frames=s.absence_max_fill_frames,
-            )
+            ind: self.clean_pose(pose, **s.clean_kwargs(fps))
             for ind, pose in multi.per_individual.items()
         }
         multi = multi._replace(per_individual=cleaned)
@@ -531,8 +525,14 @@ class PoseProcessingService:
         settings: "PoseSmoothingSettings | None" = None,
         keypoint_aliases: "dict[str, str] | None" = None,
         keep_zones: list[dict] | None = None,
+        fps: float | None = None,
     ) -> PoseData:
         """Load a pose file and apply temporal smoothing with the given settings.
+
+        The settings are durations in seconds.  ``fps`` is the session's own
+        frame rate and turns them into frame counts, so sessions recorded at
+        different rates are smoothed over the same stretch of time.  Without
+        it the file is treated as 30 fps.
 
         This is the preferred entry point for all downstream services.  Pass
         ``PoseSmoothingSettings.load_from_project(root)`` to apply the project's
@@ -545,11 +545,7 @@ class PoseProcessingService:
         pose = self.load(path, keypoint_aliases=keypoint_aliases)
         return self.clean_pose(
             pose,
-            likelihood_threshold=s.likelihood_threshold,
-            interpolate=s.interpolate_dropouts,
-            interpolate_max_gap=s.interpolate_max_gap,
-            smoothing_window=s.smoothing_window,
-            absence_max_fill_frames=s.absence_max_fill_frames,
+            **s.clean_kwargs(fps),
             keep_zones=keep_zones if s.roi_keypoint_mask else None,
             keep_margin_px=s.roi_mask_margin_px,
         )
@@ -1111,7 +1107,7 @@ class PoseProcessingService:
         )
         pose = self.load_and_clean(
             pose_path, settings=smoothing, keypoint_aliases=keypoint_aliases,
-            keep_zones=keep_zones,
+            keep_zones=keep_zones, fps=fps,
         )
         df = self.compute_frame_pose_features(
             pose=pose,
@@ -1602,6 +1598,7 @@ class PoseProcessingService:
             settings=smoothing,
             keypoint_aliases=keypoint_aliases,
             identity_corrections=identity_corrections,
+            fps=fps,
         )
         poses = multi.per_individual
         compute_social = enable_social_features and len(poses) > 1
