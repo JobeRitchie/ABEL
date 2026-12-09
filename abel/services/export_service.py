@@ -23,6 +23,18 @@ from abel.services.project_merge_service import ProjectMergeService
 
 
 @dataclass
+class _AnimalOverlay:
+    """One animal of a multi-animal session: its pose and its own behaviors."""
+
+    name: str
+    color_bgr: tuple[int, int, int]
+    x_vals: np.ndarray
+    y_vals: np.ndarray
+    lk_vals: np.ndarray
+    behavior_intervals: dict[str, list[tuple[int, int]]]
+
+
+@dataclass
 class _SessionRenderTask:
     """All data needed by a worker thread to render one session's labeled video."""
 
@@ -51,6 +63,11 @@ class _SessionRenderTask:
     # Optional progress callback: (current_seg, total_segs, message) -> None
     # Set after construction once the full task list size is known.
     progress_fn: Any = None
+    # Multi-animal sessions: every animal's keypoints and behaviors, drawn in
+    # that animal's identity color.  ``behavior_intervals`` then holds only the
+    # behaviors no animal could be credited with (session-level bouts), and the
+    # top-level pose arrays are unused.
+    animals: list[_AnimalOverlay] = field(default_factory=list)
 
 
 @dataclass
@@ -1050,8 +1067,14 @@ class ExportService:
         context_frames: int = 150,
         n_workers: int = 0,
         whole_video: bool = True,
+        output_dir: Path | None = None,
     ) -> ExportResult:
         """Export annotated tracking videos for sessions that have confirmed bouts.
+
+        Multi-animal sessions draw every animal's keypoints in its identity
+        color and list each animal's own behaviors (from its per-animal trace,
+        or reviewed labels on that animal).  Bouts that only exist at session
+        level, with no animal to credit, are listed under "Either".
 
         When *whole_video* is True (the default) each session is re-encoded in full
        , every frame from 0 to the last frame, with overlays drawn on the frames
@@ -1089,6 +1112,7 @@ class ExportService:
             return out
 
         intervals_by_session = self._confirmed_intervals_by_session(candidates, decisions)
+        allowed: set[str] | None = None
         if behavior_filter is not None:
             selected = {
                 self._normalize_behavior_token(v)
@@ -1096,7 +1120,7 @@ class ExportService:
                 if str(v).strip()
             }
             alias_map = self._behavior_alias_tokens()
-            allowed: set[str] = set()
+            allowed = set()
             for token in selected:
                 allowed.add(token)
                 allowed.update(alias_map.get(token, set()))
@@ -1143,8 +1167,19 @@ class ExportService:
         _progress(0, 1, debug_overall)
 
         subject_by_session = self._subject_by_session()
-        out_dir = self._project_root / "exports" / "labeled_videos"
+        out_dir = Path(output_dir) if output_dir is not None else self._project_root / "exports" / "labeled_videos"
         out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Multi-animal sessions: each animal's own bouts, so the video can say
+        # which mouse is doing what instead of one merged session label.
+        multi_sessions = {
+            s.session_id for s in manifest.linked_sessions
+            if len(s.individuals or []) > 1 and s.session_id in intervals_by_session
+        }
+        animal_intervals_by_session = (
+            self._animal_intervals_by_session(candidates, decisions, multi_sessions, allowed)
+            if multi_sessions else {}
+        )
 
         # Pre-compute global advanced-overlay behavior info once (read-only, safe across threads)
         _adv_behavior_info_global: dict[str, dict] = (
@@ -1174,12 +1209,6 @@ class ExportService:
                 out.warnings.append(f"[{session_id}] pose file not found.")
                 continue
 
-            try:
-                pose = self._pose.load_and_clean(pose_path, manifest.smoothing_settings)
-            except Exception as exc:
-                out.warnings.append(f"[{session_id}] failed to load pose: {exc}")
-                continue
-
             # Open briefly to read video metadata, then release; worker will reopen.
             _probe = cv2.VideoCapture(str(video_path))
             if not _probe.isOpened():
@@ -1193,6 +1222,23 @@ class ExportService:
             _probe.release()
             if _width <= 0 or _height <= 0:
                 out.warnings.append(f"[{session_id}] invalid video dimensions.")
+                continue
+
+            animals: list[_AnimalOverlay] = []
+            try:
+                if session_id in multi_sessions:
+                    pose, animals, behavior_intervals = self._multi_animal_overlays(
+                        session,
+                        pose_path,
+                        manifest.smoothing_settings,
+                        _fps,
+                        behavior_intervals,
+                        animal_intervals_by_session.get(session_id, {}),
+                    )
+                else:
+                    pose = self._pose.load_and_clean(pose_path, manifest.smoothing_settings, fps=_fps)
+            except Exception as exc:
+                out.warnings.append(f"[{session_id}] failed to load pose: {exc}")
                 continue
 
             subject = (subject_by_session.get(session_id, session_id) or session_id).strip()
@@ -1228,6 +1274,9 @@ class ExportService:
                 continue
 
             _display_name_cache = {b: self._behavior_display_name(b) for b in behavior_intervals}
+            for _animal in animals:
+                for b in _animal.behavior_intervals:
+                    _display_name_cache.setdefault(b, self._behavior_display_name(b))
             tasks.append(_SessionRenderTask(
                 session_id=session_id,
                 video_path=video_path,
@@ -1247,6 +1296,7 @@ class ExportService:
                 adv_behavior_info=_adv_behavior_info_global,
                 display_name_cache=_display_name_cache,
                 whole_video=whole_video,
+                animals=animals,
             ))
 
         if not tasks:
@@ -1727,71 +1777,17 @@ class ExportService:
                     all_trace_paths[session_id] = str(v)
 
         # Cleanup frames are project frames; sessions at another rate rescale.
-        from abel.temporal_refinement.bout_postprocess import trace_to_intervals  # noqa: PLC0415
         from abel.utils.session_fps import session_fps_scales  # noqa: PLC0415
 
         fps_scales = session_fps_scales(self._project_root)
 
         out: dict[str, dict[str, list[tuple[int, int]]]] = {}
         for session_id, path_raw in all_trace_paths.items():
-            path = Path(str(path_raw).strip())
-            if not path.exists():
+            covered = self._trace_file_intervals(path_raw, fps_scales.get(str(session_id)))
+            if covered is None:
                 continue
-            try:
-                df = pd.read_parquet(path)
-            except Exception:
-                continue
-            if df.empty or "frame" not in df.columns:
-                continue
-
-            # Support both multi-behavior (prob_*) and single-behavior (probability) columns
-            prob_cols = [c for c in df.columns if str(c).startswith("prob_")]
-            single_prob = "probability" in df.columns and not prob_cols
-            if single_prob:
-                prob_cols = ["probability"]
-            if not prob_cols:
-                continue
-
-            frames = pd.to_numeric(df["frame"], errors="coerce").fillna(0).to_numpy(dtype=int)
             by_behavior = out.setdefault(str(session_id), {})
-            for col in prob_cols:
-                if single_prob:
-                    # Single-column traces don't encode a behavior token;
-                    # skip: they are handled by the bout-parquet fallback.
-                    continue
-                token = str(col).removeprefix("prob_").strip()
-                if not token or self._is_no_behavior_token(token):
-                    continue
-
-                behavior_name = self._behavior_name(token)
-                if self._is_no_behavior_token(behavior_name):
-                    continue
-
-                cfg = self._temporal_review_settings_for_token(token)
-
-                probs = pd.to_numeric(df[col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
-                # Smoothing BEFORE thresholding, matching the Temporal Review UI
-                intervals = trace_to_intervals(
-                    probs,
-                    onset_threshold=float(cfg["onset_threshold"]),
-                    min_bout_duration_frames=int(cfg["min_bout_duration_frames"]),
-                    merge_gap_frames=int(cfg["merge_gap_frames"]),
-                    fps_scale=fps_scales.get(str(session_id)),
-                )
-                if not intervals:
-                    continue
-
-                mapped: list[tuple[int, int]] = []
-                for s, e in intervals:
-                    if s < 0 or s >= len(frames):
-                        continue
-                    e_idx = min(max(s, e), len(frames) - 1)
-                    start_frame = int(frames[s])
-                    end_frame = int(frames[e_idx])
-                    if end_frame < start_frame:
-                        end_frame = start_frame
-                    mapped.append((start_frame, end_frame))
-
+            for behavior_name, mapped in covered.items():
                 if mapped:
                     by_behavior.setdefault(behavior_name, []).extend(mapped)
 
@@ -1799,6 +1795,215 @@ class ExportService:
             for behavior, intervals in by_behavior.items():
                 intervals.sort(key=lambda x: (x[0], x[1]))
         return out
+
+    def _trace_file_intervals(
+        self, path_raw: Any, fps_scale: float | None,
+    ) -> dict[str, list[tuple[int, int]]] | None:
+        """Bouts of every behavior in one trace parquet, using the current
+        temporal-review settings.
+
+        Returns ``{behavior_name: intervals}`` for every ``prob_*`` column,
+        including behaviors with no bouts (an empty list), so a caller can tell
+        "this trace scored the behavior and found nothing" from "not scored".
+        ``None`` when the file is missing or unreadable.
+        """
+        from abel.temporal_refinement.bout_postprocess import trace_to_intervals  # noqa: PLC0415
+
+        path = Path(str(path_raw).strip())
+        if not path.exists():
+            return None
+        try:
+            df = pd.read_parquet(path)
+        except Exception:
+            return None
+        if df.empty or "frame" not in df.columns:
+            return None
+
+        # Single-column traces (``probability`` only) don't encode a behavior
+        # token; they are handled by the bout-parquet fallback.
+        prob_cols = [c for c in df.columns if str(c).startswith("prob_")]
+        if not prob_cols:
+            return None
+
+        frames = pd.to_numeric(df["frame"], errors="coerce").fillna(0).to_numpy(dtype=int)
+        out: dict[str, list[tuple[int, int]]] = {}
+        for col in prob_cols:
+            token = str(col).removeprefix("prob_").strip()
+            if not token or self._is_no_behavior_token(token):
+                continue
+
+            behavior_name = self._behavior_name(token)
+            if self._is_no_behavior_token(behavior_name):
+                continue
+
+            cfg = self._temporal_review_settings_for_token(token)
+
+            probs = pd.to_numeric(df[col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            # Smoothing BEFORE thresholding, matching the Temporal Review UI
+            intervals = trace_to_intervals(
+                probs,
+                onset_threshold=float(cfg["onset_threshold"]),
+                min_bout_duration_frames=int(cfg["min_bout_duration_frames"]),
+                merge_gap_frames=int(cfg["merge_gap_frames"]),
+                fps_scale=fps_scale,
+            )
+
+            mapped = out.setdefault(behavior_name, [])
+            for s, e in intervals or []:
+                if s < 0 or s >= len(frames):
+                    continue
+                e_idx = min(max(s, e), len(frames) - 1)
+                start_frame = int(frames[s])
+                end_frame = int(frames[e_idx])
+                if end_frame < start_frame:
+                    end_frame = start_frame
+                mapped.append((start_frame, end_frame))
+        return out
+
+    def _animal_trace_paths(self) -> dict[str, dict[str, str]]:
+        """``{session_id: {animal_id: trace_path}}`` from the inference manifests."""
+        out: dict[str, dict[str, str]] = {}
+        if self._project_root is None:
+            return out
+        root = self._project_root / "derived" / "temporal_refinement"
+        if not root.exists():
+            return out
+        for concept_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+            try:
+                latest = json.loads((concept_dir / "latest.json").read_text(encoding="utf-8"))
+                manifest_path = Path(str(latest.get("inference_dir", "")).strip()) / "inference_manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            for sid, by_animal in dict(manifest.get("animal_trace_paths", {}) or {}).items():
+                # Same rule as the session traces: the first manifest wins.
+                if str(sid) not in out and by_animal:
+                    out[str(sid)] = {str(a): str(p) for a, p in dict(by_animal).items()}
+        return out
+
+    def _animal_intervals_by_session(
+        self,
+        candidates: list[CandidateWindow],
+        decisions: list[ReviewDecision],
+        session_ids: set[str],
+        allowed_tokens: set[str] | None = None,
+    ) -> dict[str, dict[str, dict[str, list[tuple[int, int]]]]]:
+        """``{session_id: {animal_id: {behavior: intervals}}}`` for multi-animal sessions.
+
+        Each animal's own trace gives its bouts, cleaned with the same
+        temporal-review settings as the session trace.  A behavior that trace
+        does not score falls back to the reviewer's accepted clips of that
+        animal.  A behavior listed for an animal (even with no bouts) is
+        credited per animal; anything else stays session-level.
+        """
+        from abel.services.identity_remap_service import parse_segment_id  # noqa: PLC0415
+        from abel.utils.session_fps import session_fps_scales  # noqa: PLC0415
+
+        def _keep(behavior: str) -> bool:
+            return allowed_tokens is None or self._normalize_behavior_token(behavior) in allowed_tokens
+
+        fps_scales = session_fps_scales(self._project_root) if self._project_root else {}
+        out: dict[str, dict[str, dict[str, list[tuple[int, int]]]]] = {}
+        for sid, by_animal in self._animal_trace_paths().items():
+            if sid not in session_ids:
+                continue
+            for animal_id, path in by_animal.items():
+                covered = self._trace_file_intervals(path, fps_scales.get(sid))
+                if covered:
+                    out.setdefault(sid, {})[animal_id] = {
+                        b: list(ivs) for b, ivs in covered.items() if _keep(b)
+                    }
+
+        # Reviewed clips carry their animal in the segment id.
+        dec_by_id = {d.clip_id: d for d in decisions}
+        reviewed: dict[str, dict[str, dict[str, list[tuple[int, int]]]]] = {}
+        for cand in self._confirmed_candidates(candidates, decisions):
+            if cand.session_id not in session_ids:
+                continue
+            parsed = parse_segment_id(cand.window_id, cand.session_id)
+            if parsed is None:
+                continue
+            animal_id = parsed[0]
+            dec = dec_by_id.get(cand.window_id)
+            token = cand.behavior_id
+            if dec and str(dec.behavior_label or "").strip():
+                token = str(dec.behavior_label).strip()
+            behavior = self._behavior_name(token)
+            if self._is_no_behavior_token(behavior) or not _keep(behavior):
+                continue
+            start = int(dec.adjusted_start_frame) if dec and dec.adjusted_start_frame is not None else int(cand.start_frame)
+            end = int(dec.adjusted_end_frame) if dec and dec.adjusted_end_frame is not None else int(cand.end_frame)
+            reviewed.setdefault(cand.session_id, {}).setdefault(animal_id, {}).setdefault(
+                behavior, []
+            ).append((start, max(start, end)))
+
+        for sid, by_animal in reviewed.items():
+            for animal_id, by_behavior in by_animal.items():
+                target = out.setdefault(sid, {}).setdefault(animal_id, {})
+                for behavior, ivs in by_behavior.items():
+                    if behavior not in target:
+                        target[behavior] = ivs
+
+        for by_animal in out.values():
+            for by_behavior in by_animal.values():
+                for ivs in by_behavior.values():
+                    ivs.sort()
+        return out
+
+    def _multi_animal_overlays(
+        self,
+        session: Any,
+        pose_path: Path,
+        smoothing: Any,
+        fps: float,
+        session_intervals: dict[str, list[tuple[int, int]]],
+        animal_intervals: dict[str, dict[str, list[tuple[int, int]]]],
+    ) -> tuple[Any, list[_AnimalOverlay], dict[str, list[tuple[int, int]]]]:
+        """Load every animal of a multi-animal session for the labeled video.
+
+        Returns ``(first_pose, animals, unattributed)``: the first animal's pose
+        (for frame-count bookkeeping), one :class:`_AnimalOverlay` per animal in
+        file order with the identity colors the review clips use, and the
+        session-level behaviors that no animal's own data covers.  Identity
+        corrections are applied so each animal matches its features and traces.
+        """
+        from abel.services.identity_remap_service import resolved_animal_ids  # noqa: PLC0415
+        from abel.utils.individual_colors import color_for_bgr  # noqa: PLC0415
+
+        multi = self._pose.load_and_clean_multi(
+            pose_path,
+            smoothing,
+            identity_corrections=list(session.identity_corrections or []),
+            fps=fps,
+        )
+        inds = [i for i in multi.individuals if i in multi.per_individual]
+        if not inds:
+            raise ValueError("pose file has no individuals")
+        n = int(multi.n_frames)
+        imap = dict(session.individual_subject_map or {})
+        subject_key = str(session.subject_key or session.subject_id or session.session_id)
+        animal_ids = resolved_animal_ids(inds, imap, subject_key)
+
+        credited: set[str] = set()
+        for by_behavior in animal_intervals.values():
+            credited.update(by_behavior)
+
+        animals: list[_AnimalOverlay] = []
+        first_pose = None
+        for idx, ind in enumerate(inds):
+            pose = PoseProcessingService._pad_pose_to(multi.per_individual[ind], n)
+            if first_pose is None:
+                first_pose = pose
+            animals.append(_AnimalOverlay(
+                name=str(imap.get(ind) or ind),
+                color_bgr=color_for_bgr(idx),
+                x_vals=pose.x.to_numpy(dtype=float),
+                y_vals=pose.y.to_numpy(dtype=float),
+                lk_vals=pose.likelihood.to_numpy(dtype=float),
+                behavior_intervals=dict(animal_intervals.get(animal_ids[ind], {})),
+            ))
+        unattributed = {b: ivs for b, ivs in session_intervals.items() if b not in credited}
+        return first_pose, animals, unattributed
 
     def _temporal_review_settings_for_token(self, token: str) -> dict[str, Any]:
         from abel.temporal_refinement.bout_postprocess import review_default_settings  # noqa: PLC0415
@@ -1928,14 +2133,33 @@ class ExportService:
         session_id = task.session_id
         n_frames = task.n_frames
 
+        # One overlay group per labeled subject.  A single-animal session is one
+        # unnamed group (the original look).  A multi-animal session has one
+        # group per animal in its identity color, plus an "Either" group for
+        # session-level bouts no animal could be credited with.
+        groups: list[dict[str, Any]] = []
+        if task.animals:
+            for animal in task.animals:
+                groups.append({
+                    "name": animal.name,
+                    "color": tuple(int(c) for c in animal.color_bgr),
+                    "intervals": animal.behavior_intervals,
+                })
+            if any(task.behavior_intervals.values()):
+                groups.append({"name": "Either", "color": (200, 200, 200), "intervals": task.behavior_intervals})
+        else:
+            groups.append({"name": "", "color": None, "intervals": task.behavior_intervals})
+        multi_animal = bool(task.animals)
+
         # Build per-behavior boolean arrays for O(1) active-set lookup per frame.
-        _behavior_names_sorted = sorted(task.behavior_intervals.keys())
-        _behavior_active_arr: dict[str, np.ndarray] = {}
-        for _bname, _bintervals in task.behavior_intervals.items():
-            _a = np.zeros(n_frames, dtype=bool)
-            for _s, _e in _bintervals:
-                _a[max(0, _s) : min(n_frames, _e + 1)] = True
-            _behavior_active_arr[_bname] = _a
+        for g in groups:
+            g["names_sorted"] = sorted(g["intervals"].keys())
+            g["active_arr"] = {}
+            for _bname, _bintervals in g["intervals"].items():
+                _a = np.zeros(n_frames, dtype=bool)
+                for _s, _e in _bintervals:
+                    _a[max(0, _s) : min(n_frames, _e + 1)] = True
+                g["active_arr"][_bname] = _a
 
         # Build seek-based segment list.  In whole-video mode the entire session
         # is encoded continuously so the output never jumps between distant bouts;
@@ -1948,8 +2172,12 @@ class ExportService:
                 n_frames, max(1, int(task.segment_workers))
             )
         else:
+            _all_intervals: dict[str, list[tuple[int, int]]] = {}
+            for gi, g in enumerate(groups):
+                for _bname, _bintervals in g["intervals"].items():
+                    _all_intervals[f"{gi}:{_bname}"] = list(_bintervals)
             export_segments = ExportService._build_export_segments(
-                task.behavior_intervals, n_frames, task.context_frames
+                _all_intervals, n_frames, task.context_frames
             )
         if not export_segments:
             warnings_out.append(f"[{session_id}] no export segments after interval merge.")
@@ -1962,15 +2190,12 @@ class ExportService:
         )
 
         # Advanced overlay: cumulative sums for fast-forward after seek.
-        _adv_sorted_names: list[str] = []
-        _adv_cumulative: dict[str, int] = {}
-        _adv_cumsum: dict[str, np.ndarray] = {}
         if task.overlay_mode == "advanced":
-            _adv_sorted_names = sorted(task.behavior_intervals.keys(), key=str.lower)
-            _adv_cumulative = {name: 0 for name in _adv_sorted_names}
-            _adv_cumsum = {
-                name: np.cumsum(_behavior_active_arr[name]) for name in _adv_sorted_names
-            }
+            for g in groups:
+                g["adv_names"] = sorted(g["intervals"].keys(), key=str.lower)
+                g["adv_cumsum"] = {
+                    name: np.cumsum(g["active_arr"][name]) for name in g["adv_names"]
+                }
 
         # Per-session loop-invariant constants.
         _ov_s = task.overlay_settings or {}
@@ -1979,16 +2204,38 @@ class ExportService:
         _kp_conf_thresh = float(_ov_s.get("keypoint_confidence_threshold", 0.20))
         _circle_r = max(2, int(round(task.height / 250)) + _kp_r_offset)
         _circle_t = max(1, _circle_r // 2)
-        x_vals = task.x_vals
-        y_vals = task.y_vals
-        lk_vals = task.lk_vals
-        _n_parts = min(len(task.part_names), x_vals.shape[1], y_vals.shape[1], lk_vals.shape[1]) if x_vals.ndim == 2 and y_vals.ndim == 2 and lk_vals.ndim == 2 else 0
-        _part_color_cache = [ExportService._part_color(i) for i in range(_n_parts)]
 
-        # Precompute integer coordinates and confidence mask once to reduce per-frame Python overhead.
-        _x_int = np.rint(x_vals[:n_frames, :_n_parts]).astype(np.int32, copy=False) if _n_parts > 0 else np.empty((n_frames, 0), dtype=np.int32)
-        _y_int = np.rint(y_vals[:n_frames, :_n_parts]).astype(np.int32, copy=False) if _n_parts > 0 else np.empty((n_frames, 0), dtype=np.int32)
-        _conf_mask = (lk_vals[:n_frames, :_n_parts] >= _kp_conf_thresh) if _n_parts > 0 else np.empty((n_frames, 0), dtype=bool)
+        # Precompute integer coordinates and confidence masks once to reduce
+        # per-frame Python overhead.  Single-animal points keep per-body-part
+        # colors; multi-animal points take their animal's identity color so it
+        # is clear which keypoints belong to which mouse.
+        def _keypoint_set(x_vals, y_vals, lk_vals, color) -> dict[str, Any]:
+            n_parts = (
+                min(len(task.part_names), x_vals.shape[1], y_vals.shape[1], lk_vals.shape[1])
+                if x_vals.ndim == 2 and y_vals.ndim == 2 and lk_vals.ndim == 2 else 0
+            )
+            rows = min(n_frames, x_vals.shape[0] if n_parts else 0)
+            with np.errstate(invalid="ignore"):
+                x_int = np.rint(np.nan_to_num(x_vals[:rows, :n_parts], nan=-1.0)).astype(np.int32)
+                y_int = np.rint(np.nan_to_num(y_vals[:rows, :n_parts], nan=-1.0)).astype(np.int32)
+                conf = (
+                    (lk_vals[:rows, :n_parts] >= _kp_conf_thresh)
+                    & np.isfinite(x_vals[:rows, :n_parts])
+                    & np.isfinite(y_vals[:rows, :n_parts])
+                )
+            colors = [color or ExportService._part_color(i) for i in range(n_parts)]
+            return {"x": x_int, "y": y_int, "conf": conf, "colors": colors, "n": n_parts}
+
+        if multi_animal:
+            _kp_sets = [
+                _keypoint_set(a.x_vals, a.y_vals, a.lk_vals, tuple(int(c) for c in a.color_bgr))
+                for a in task.animals
+            ]
+        else:
+            _kp_sets = [_keypoint_set(task.x_vals, task.y_vals, task.lk_vals, None)]
+        _tag_font = _cv2.FONT_HERSHEY_SIMPLEX
+        _tag_scale = max(0.35, min(0.9, task.height / 1100.0))
+        _tag_thick = max(1, int(round(task.height / 600)))
         total_segs = len(export_segments)
         heartbeat_every = max(120, int(round(task.fps * 5.0)))
 
@@ -2002,15 +2249,19 @@ class ExportService:
             local_warnings: list[str] = []
             local_frames_written = 0
             _label_render_cache: dict[str, tuple] = {}
-            _adv_buf: dict = {}
-            _adv_cumulative_local: dict[str, int] = {}
+            # Per-group advanced-overlay state (buffers + running durations).
+            _adv_bufs: list[dict] = [{} for _ in groups]
+            _adv_cumulative_local: list[dict[str, int]] = [{} for _ in groups]
 
-            if task.overlay_mode == "advanced" and _adv_cumsum:
-                for name in _adv_sorted_names:
-                    if seg_start <= 0:
-                        _adv_cumulative_local[name] = 0
-                    else:
-                        _adv_cumulative_local[name] = int(_adv_cumsum[name][min(seg_start - 1, n_frames - 1)])
+            if task.overlay_mode == "advanced":
+                for gi, g in enumerate(groups):
+                    for name in g["adv_names"]:
+                        if seg_start <= 0:
+                            _adv_cumulative_local[gi][name] = 0
+                        else:
+                            _adv_cumulative_local[gi][name] = int(
+                                g["adv_cumsum"][name][min(seg_start - 1, n_frames - 1)]
+                            )
 
             if task.progress_fn is not None:
                 task.progress_fn(seg_idx + 1, total_segs, total_export_frames)
@@ -2032,36 +2283,67 @@ class ExportService:
                     local_warnings.append(f"[{session_id}] segment {seg_idx + 1}/{total_segs} decode failed at frame {frame_idx}.")
                     break
 
-                if _n_parts > 0 and frame_idx < _conf_mask.shape[0]:
-                    visible_parts = np.flatnonzero(_conf_mask[frame_idx])
+                for kp_idx, kp in enumerate(_kp_sets):
+                    if kp["n"] <= 0 or frame_idx >= kp["conf"].shape[0]:
+                        continue
+                    visible_parts = np.flatnonzero(kp["conf"][frame_idx])
                     for part_idx in visible_parts.tolist():
-                        px = int(_x_int[frame_idx, part_idx])
-                        py = int(_y_int[frame_idx, part_idx])
-                        color = _part_color_cache[part_idx]
+                        px = int(kp["x"][frame_idx, part_idx])
+                        py = int(kp["y"][frame_idx, part_idx])
+                        color = kp["colors"][part_idx]
                         _cv2.circle(frame, (px, py), _circle_r, color, -1, lineType=_cv2.LINE_AA)
                         if _kp_outline_on:
                             _cv2.circle(frame, (px, py), _circle_r, (0, 0, 0), _circle_t, lineType=_cv2.LINE_AA)
+                    if multi_animal and visible_parts.size:
+                        # Name tag just above the animal's highest visible point.
+                        tx = int(np.median(kp["x"][frame_idx, visible_parts]))
+                        ty = int(kp["y"][frame_idx, visible_parts].min()) - _circle_r * 2
+                        tag = task.animals[kp_idx].name
+                        (tw, _), _ = _cv2.getTextSize(tag, _tag_font, _tag_scale, _tag_thick)
+                        org = (max(0, min(task.width - tw, tx - tw // 2)), max(12, ty))
+                        _cv2.putText(frame, tag, org, _tag_font, _tag_scale, (0, 0, 0), _tag_thick + 2, _cv2.LINE_AA)
+                        _cv2.putText(frame, tag, org, _tag_font, _tag_scale, kp["colors"][0], _tag_thick, _cv2.LINE_AA)
 
-                active = [
-                    name for name in _behavior_names_sorted
-                    if _behavior_active_arr[name][frame_idx]
+                group_active = [
+                    [name for name in g["names_sorted"] if g["active_arr"][name][frame_idx]]
+                    for g in groups
                 ]
 
                 if task.overlay_mode == "advanced":
-                    for name in active:
-                        _adv_cumulative_local[name] = _adv_cumulative_local.get(name, 0) + 1
-                    ExportService._draw_advanced_overlay(
+                    # One panel per group, side by side along the bottom.
+                    x_offset = 0
+                    for gi, g in enumerate(groups):
+                        for name in group_active[gi]:
+                            _adv_cumulative_local[gi][name] = _adv_cumulative_local[gi].get(name, 0) + 1
+                        right = ExportService._draw_advanced_overlay(
+                            frame,
+                            task.fps,
+                            g["adv_names"],
+                            group_active[gi],
+                            _adv_cumulative_local[gi],
+                            task.adv_behavior_info,
+                            overlay_settings=task.overlay_settings,
+                            _buf=_adv_bufs[gi],
+                            x_offset=x_offset,
+                            title=g["name"] or None,
+                            title_color=g["color"],
+                        )
+                        if right is not None:
+                            x_offset = right
+                elif multi_animal:
+                    lines = []
+                    for gi, g in enumerate(groups):
+                        names = [task.display_name_cache.get(b, b) for b in group_active[gi]]
+                        lines.append(f"{g['name']}: " + (", ".join(names) if names else "none"))
+                    ExportService._draw_top_right_label(
                         frame,
-                        task.fps,
-                        _adv_sorted_names,
-                        active,
-                        _adv_cumulative_local,
-                        task.adv_behavior_info,
+                        "\n".join(lines),
                         overlay_settings=task.overlay_settings,
-                        _buf=_adv_buf,
+                        _cache=_label_render_cache,
+                        line_colors=[g["color"] for g in groups],
                     )
                 else:
-                    display_names = [task.display_name_cache.get(b, b) for b in active]
+                    display_names = [task.display_name_cache.get(b, b) for b in group_active[0]]
                     text = "Behavior: " + (", ".join(display_names) if display_names else "none")
                     ExportService._draw_top_right_label(
                         frame,
@@ -2388,8 +2670,17 @@ class ExportService:
 
     @staticmethod
     def _draw_top_right_label(
-        frame, text: str, overlay_settings: dict | None = None, _cache: dict | None = None
+        frame,
+        text: str,
+        overlay_settings: dict | None = None,
+        _cache: dict | None = None,
+        line_colors: list | None = None,
     ) -> None:
+        """Draw *text* in a dark box at the top right.
+
+        ``\\n`` starts a new line.  ``line_colors`` gives each line its own BGR
+        text color (``None`` entries keep the default light gray).
+        """
         import cv2  # noqa: PLC0415
 
         ov = overlay_settings or {}
@@ -2398,12 +2689,17 @@ class ExportService:
         # Scale text relative to video height: larger for HD+ content
         scale = max(0.35, min(0.8, h / 1200.0)) * float(ov.get("basic_label_scale_factor", 1.0))
         thickness = max(1, int(round(h / 600)) + int(ov.get("text_thickness_offset", 0)))
-        (tw, th), baseline = cv2.getTextSize(text, font, scale, thickness)
+        lines = text.split("\n")
+        sizes = [cv2.getTextSize(line, font, scale, thickness) for line in lines]
+        tw = max(s[0][0] for s in sizes)
+        th = max(s[0][1] for s in sizes)
+        baseline = max(s[1] for s in sizes)
         margin = max(6, int(h * 0.005))
+        line_h = th + baseline + margin
         x2 = w - margin
         x1 = max(0, x2 - tw - margin * 2)
         y1 = margin
-        y2 = min(h - 1, y1 + th + baseline + margin * 2)
+        y2 = min(h - 1, y1 + th + baseline + margin * 2 + line_h * (len(lines) - 1))
 
         x1c, y1c = max(0, min(w, x1)), max(0, min(h, y1))
         x2c, y2c = max(0, min(w, x2)), max(0, min(h, y2))
@@ -2430,18 +2726,25 @@ class ExportService:
             cv2.rectangle(border_mask, (0, 0), (ss_w - 1, ss_h - 1), 255, max(1, ss), cv2.LINE_AA)
             ExportService._blend_masked_color(overlay_ss, alpha_ss, border_mask, (230, 230, 230), 1.0)
 
-            text_mask = np.zeros((ss_h, ss_w), dtype=np.uint8)
-            cv2.putText(
-                text_mask,
-                text,
-                (margin * ss, ss_h - margin * ss),
-                font,
-                scale * ss,
-                255,
-                max(1, int(round(thickness * ss))),
-                cv2.LINE_AA,
-            )
-            ExportService._blend_masked_color(overlay_ss, alpha_ss, text_mask, (240, 240, 240), 1.0)
+            n_lines = len(lines)
+            for li, line in enumerate(lines):
+                text_mask = np.zeros((ss_h, ss_w), dtype=np.uint8)
+                # Lines stack upward from the bottom margin, last line lowest.
+                y_base = ss_h - margin * ss - (n_lines - 1 - li) * line_h * ss
+                cv2.putText(
+                    text_mask,
+                    line,
+                    (margin * ss, y_base),
+                    font,
+                    scale * ss,
+                    255,
+                    max(1, int(round(thickness * ss))),
+                    cv2.LINE_AA,
+                )
+                color = (240, 240, 240)
+                if line_colors and li < len(line_colors) and line_colors[li] is not None:
+                    color = tuple(int(c) for c in line_colors[li])
+                ExportService._blend_masked_color(overlay_ss, alpha_ss, text_mask, color, 1.0)
 
             if ss > 1:
                 overlay_small = cv2.resize(overlay_ss, (roi_w, roi_h), interpolation=cv2.INTER_AREA)
@@ -2505,13 +2808,21 @@ class ExportService:
         behavior_info: dict[str, dict],
         overlay_settings: dict | None = None,
         _buf: dict | None = None,
-    ) -> None:
+        x_offset: int = 0,
+        title: str | None = None,
+        title_color: tuple[int, int, int] | None = None,
+    ) -> int | None:
         """Draw the advanced overlay: cumulative-duration panel (bottom-left)
-        with prominent active-behavior indicators."""
+        with prominent active-behavior indicators.
+
+        ``x_offset`` shifts the panel right (to place one panel per animal side
+        by side) and ``title`` adds a header row in ``title_color``.  Returns
+        the panel's right edge, or ``None`` when nothing was drawn.
+        """
         import cv2  # noqa: PLC0415
 
         if not behavior_names:
-            return
+            return None
 
         ov = overlay_settings or {}
 
@@ -2559,14 +2870,18 @@ class ExportService:
             # Use a fixed-width reference string so panel_w stays constant as
             # cumulative durations grow (avoids repeated resizing of preallocated buffers).
             (max_dur_w, _), _ = cv2.getTextSize("9999.9s", font, active_scale, thick)
+            if title:
+                (title_w, _), _ = cv2.getTextSize(title, font, active_scale, thick + 1)
+                max_name_w = max(max_name_w, title_w - dot_r * 2 - max_dur_w)
             if _buf is not None:
                 _buf['_adv_col_widths'] = (max_name_w, max_dur_w)
 
         col_gap = max(6, int(margin * 1.5))
         panel_w = margin + dot_r * 2 + col_gap + max_name_w + col_gap + max_dur_w + margin
-        panel_h = len(behavior_names) * row_h + margin * 2
+        title_rows = 1 if title else 0
+        panel_h = (len(behavior_names) + title_rows) * row_h + margin * 2
 
-        bx1 = margin
+        bx1 = int(x_offset) + margin
         by1 = h - margin - panel_h
         bx2 = bx1 + panel_w
         by2 = h - margin
@@ -2576,7 +2891,7 @@ class ExportService:
         bx1c, by1c = max(0, bx1), max(0, by1)
         bx2c, by2c = min(w, bx2), min(h, by2)
         if bx2c <= bx1c or by2c <= by1c:
-            return
+            return None
 
         active_set = set(active_behaviors)
         supersample = ExportService._overlay_supersample_scale(h, ov)
@@ -2610,13 +2925,29 @@ class ExportService:
             cv2.rectangle(border_mask, (0, 0), (roi_w - 1, roi_h - 1), 255, max(1, ss), cv2.LINE_AA)
             ExportService._blend_masked_color(overlay, alpha, border_mask, border_bgr, 1.0)
 
+            if title:
+                title_mask = _alloc_mask()
+                cv2.putText(
+                    title_mask,
+                    title,
+                    (int(round(margin * ss)), int(round((margin + row_h // 2 + sample_h // 2) * ss))),
+                    font,
+                    active_scale * ss,
+                    255,
+                    max(1, int(round((thick + 1) * ss))),
+                    cv2.LINE_AA,
+                )
+                ExportService._blend_masked_color(
+                    overlay, alpha, title_mask, tuple(title_color or active_txt), 1.0,
+                )
+
             for idx, name in enumerate(behavior_names):
                 info = behavior_info.get(name, {})
                 short = str(info.get("short_name", name))
                 color_bgr = info.get("color_bgr", (200, 200, 200))
                 is_active = name in active_set
 
-                row_top = margin + idx * row_h
+                row_top = margin + (idx + title_rows) * row_h
                 row_cy = row_top + row_h // 2
 
                 if is_active:
@@ -2732,6 +3063,7 @@ class ExportService:
                     ExportService._blend_masked_color(overlay, alpha, bar_mask, color_bgr, 1.0)
 
         ExportService._composite_supersampled_roi(frame, bx1c, by1c, bx2c, by2c, supersample, _draw, _buf=_buf)
+        return bx2c
 
     @staticmethod
     def _confirmed_candidates(

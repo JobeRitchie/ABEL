@@ -7,10 +7,17 @@ entry here and update ``VERSION_DATE`` to that release's date.
 from __future__ import annotations
 
 # Date of the current ``abel.__version__`` release.
-VERSION_DATE = "December 4, 2026"
+VERSION_DATE = "December 9, 2026"
 
 # (version, date, [bullet lines]), newest first.
 CHANGELOG: list[tuple[str, str, list[str]]] = [
+    ("0.39.0", "December 9, 2026", [
+        "New: labeled videos from multi-animal sessions show every animal. Each animal's keypoints are drawn in its identity color with its name above it. Before, only the first animal's keypoints were drawn.",
+        "New: the overlay lists each animal's own behaviors. Basic mode shows one colored line per animal. Advanced mode shows one duration panel per animal, side by side.",
+        "Each animal's behaviors come from its own trace, cleaned with the Temporal Review settings, or from reviewed clips of that animal. Bouts that only exist for the whole session are listed under 'Either'.",
+        "Identity-swap corrections are applied before drawing, so each animal matches its features and traces.",
+        "Fixed: labeled video export now smooths pose at each video's own frame rate, like the rest of the app, instead of treating every video as 30 fps.",
+    ]),
     ("0.38.0", "December 4, 2026", [
         'Changed: pose smoothing is now set in seconds, not frames. Each video uses the number of frames that covers the same time at its own frame rate. Before, a 5-frame window was 0.17 s at 30 fps but 0.83 s at 6 fps, which shortened path length and lowered distance and speed in low frame rate videos.',
         'Changed: the gap interpolation limit and the absence limit are also held in seconds and converted at each video\'s frame rate.',
