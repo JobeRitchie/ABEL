@@ -4672,6 +4672,18 @@ class _SummaryStatsWidget(QWidget):
         check_all_btn.clicked.connect(self._check_all)
         uncheck_all_btn = QPushButton("Uncheck All")
         uncheck_all_btn.clicked.connect(self._uncheck_all)
+        check_sel_btn = QPushButton("Check Selected")
+        check_sel_btn.setToolTip(
+            "Check the highlighted sessions.\n"
+            "Select rows with Ctrl+click or Shift+click first."
+        )
+        check_sel_btn.clicked.connect(lambda: self._check_selected(True))
+        uncheck_sel_btn = QPushButton("Uncheck Selected")
+        uncheck_sel_btn.setToolTip(
+            "Uncheck the highlighted sessions.\n"
+            "Select rows with Ctrl+click or Shift+click first."
+        )
+        uncheck_sel_btn.clicked.connect(lambda: self._check_selected(False))
         self._auto_group_btn = QPushButton("Auto-Group by Session Type")
         self._auto_group_btn.setToolTip(
             "Automatically assign group labels based on detected session types\n"
@@ -4686,13 +4698,15 @@ class _SummaryStatsWidget(QWidget):
         self._assign_btn.clicked.connect(self._assign_factor_to_selected)
         sel_row.addWidget(check_all_btn)
         sel_row.addWidget(uncheck_all_btn)
-        sel_row.addWidget(self._auto_group_btn)
-        sel_row.addWidget(self._assign_btn)
+        sel_row.addWidget(check_sel_btn)
+        sel_row.addWidget(uncheck_sel_btn)
         sel_row.addStretch(1)
         gb_layout.addLayout(sel_row)
 
-        # Move up/down buttons
+        # Grouping and move up/down buttons
         move_row = QHBoxLayout()
+        move_row.addWidget(self._auto_group_btn)
+        move_row.addWidget(self._assign_btn)
         self._move_up_btn = QPushButton("\u25B2 Move Up")
         self._move_up_btn.setToolTip("Move selected sessions up in the list.")
         self._move_up_btn.clicked.connect(self._move_selected_up)
@@ -4926,6 +4940,27 @@ class _SummaryStatsWidget(QWidget):
                 item.setCheckState(Qt.CheckState.Unchecked)
         self._session_table.blockSignals(False)
         self._on_subject_toggled()
+
+    def _set_rows_checked(self, rows: list[int], checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self._session_table.blockSignals(True)
+        for row in rows:
+            item = self._session_table.item(row, 0)
+            if item is not None:
+                item.setCheckState(state)
+        self._session_table.blockSignals(False)
+        self._on_subject_toggled()
+
+    def _check_selected(self, checked: bool) -> None:
+        """Toolbar button: check or uncheck the highlighted rows."""
+        selected = self._selected_row_indices()
+        if not selected:
+            QMessageBox.information(
+                self, "Check Selected" if checked else "Uncheck Selected",
+                "Select one or more sessions first (Ctrl+click or Shift+click).",
+            )
+            return
+        self._set_rows_checked(selected, checked)
 
     # -- sorting -------------------------------------------------------
 
@@ -5199,23 +5234,11 @@ class _SummaryStatsWidget(QWidget):
             return
 
         if chosen is check_action:
-            self._session_table.blockSignals(True)
-            for row in selected:
-                item = self._session_table.item(row, 0)
-                if item:
-                    item.setCheckState(Qt.CheckState.Checked)
-            self._session_table.blockSignals(False)
-            self._on_subject_toggled()
+            self._set_rows_checked(selected, True)
             return
 
         if chosen is uncheck_action:
-            self._session_table.blockSignals(True)
-            for row in selected:
-                item = self._session_table.item(row, 0)
-                if item:
-                    item.setCheckState(Qt.CheckState.Unchecked)
-            self._session_table.blockSignals(False)
-            self._on_subject_toggled()
+            self._set_rows_checked(selected, False)
             return
 
         for action, fname in factor_actions:

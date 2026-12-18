@@ -7,10 +7,15 @@ entry here and update ``VERSION_DATE`` to that release's date.
 from __future__ import annotations
 
 # Date of the current ``abel.__version__`` release.
-VERSION_DATE = "December 9, 2026"
+VERSION_DATE = "December 18, 2026"
 
 # (version, date, [bullet lines]), newest first.
 CHANGELOG: list[tuple[str, str, list[str]]] = [
+    ("0.40.0", "December 18, 2026", [
+        "New: Check Selected and Uncheck Selected buttons above the session list in Behavior Analytics. Highlight rows with Ctrl+click or Shift+click, then check or uncheck them all at once.",
+        "Changed: the Auto-Group by Session Type and Assign Factor to Selected buttons moved down to the row with the move up and move down buttons.",
+        "Changed: new ABEL logo. The mouse in the center is a new silhouette that faces right. The app icon, the taskbar icon and the website logo all use it.",
+    ]),
     ("0.39.0", "December 9, 2026", [
         "New: labeled videos from multi-animal sessions show every animal. Each animal's keypoints are drawn in its identity color with its name above it. Before, only the first animal's keypoints were drawn.",
         "New: the overlay lists each animal's own behaviors. Basic mode shows one colored line per animal. Advanced mode shows one duration panel per animal, side by side.",

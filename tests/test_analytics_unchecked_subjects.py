@@ -86,6 +86,25 @@ def test_hidden_session_keeps_its_exclusion(_app, tmp_path: Path) -> None:
     assert tab._unchecked_subjects == {"m2"}
 
 
+def test_check_and_uncheck_selected(_app, tmp_path: Path) -> None:
+    (tmp_path / "derived").mkdir()
+    tab = _open(tmp_path, LABELS)
+    table = tab._summary_tab._session_table
+
+    table.clearSelection()
+    table.item(0, 0).setSelected(True)
+    table.item(2, 1).setSelected(True)  # any cell in the row counts
+    tab._summary_tab._check_selected(False)
+    assert _row_states(tab) == {"m1": False, "m2": True, "m3": False}
+    assert tab._unchecked_subjects == {"m1", "m3"}
+
+    table.clearSelection()
+    table.item(2, 0).setSelected(True)
+    tab._summary_tab._check_selected(True)
+    assert _row_states(tab) == {"m1": False, "m2": True, "m3": True}
+    assert tab._unchecked_subjects == {"m1"}
+
+
 def test_exclusion_follows_subject_rename(_app, tmp_path: Path) -> None:
     stems = ["m1_cond1", "m2_cond1"]
     root = tmp_path / "proj"
