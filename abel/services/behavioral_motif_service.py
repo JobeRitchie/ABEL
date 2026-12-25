@@ -192,6 +192,9 @@ class MotifSettings:
     """Factor name -> level. Transition, motif and HMM analyses use only the
     sessions whose level matches for every listed factor (for example
     ``{"Phase": "Conditioning"}``). An empty dict uses every checked session."""
+    excluded_behavior_ids: list[str] = field(default_factory=list)
+    """Behaviors left out of the transition, motif and HMM analyses. Stored as
+    exclusions so a behavior added to the project later is analyzed by default."""
 
     # -- Permutation testing ------------------------------------------------
     n_permutations: int = 1000

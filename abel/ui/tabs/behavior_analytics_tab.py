@@ -2471,7 +2471,12 @@ class BehaviorAnalyticsTab(QWidget):
             if str(b.behavior_id) != NO_BEHAVIOR_ID
         ]
         if not behavior_list:
-            return {"error": "no_behaviors"}
+            # Nothing scored yet.  Distance traveled and ROI time need only
+            # pose, so load an empty behavior set and let the pose rows follow.
+            return {
+                "summary_rows": [], "raw_bouts": {}, "n_behaviors": 0,
+                "merged_sessions": 0, "from_cache": False,
+            }
 
         # Snapshot read-only maps built on the main thread just before this
         # worker was started.  We never write to self.* from here.
@@ -2886,6 +2891,9 @@ class BehaviorAnalyticsTab(QWidget):
                 parts.append("roi:none")
         for sid in sorted(session_ids):
             pre = self._analysis_prechop_for_session(sid)
+            # The pixel scale sets the distance unit and the pixel size of any
+            # ROI given in millimeters.
+            parts.append(f"{sid}:ppm={self._pixels_per_mm_for_session(sid) or 0:.6f}")
             pp = self._pose_path_for_session(sid)
             if pp is None:
                 parts.append(f"{sid}:nopose:{pre}")
@@ -2965,7 +2973,12 @@ class BehaviorAnalyticsTab(QWidget):
         Replaces the two synchronous ``QTimer.singleShot`` passes that used to
         read every pose file on the main thread after each refresh.
         """
-        session_ids = sorted({r["session_id"] for r in self._summary_rows})
+        # Sessions with pose get distance and ROI rows whether or not any
+        # behavior has been scored for them: these measures need pose only.
+        session_ids = sorted(
+            {r["session_id"] for r in self._summary_rows}
+            | set(self._pose_session_ids())
+        )
         if not session_ids or self._project_root is None:
             self._close_loading_popup()
             return
@@ -2999,6 +3012,27 @@ class BehaviorAnalyticsTab(QWidget):
         self._pseudo_rows_worker = worker
         QThreadPool.globalInstance().start(worker)
 
+    def _pose_session_ids(self) -> list[str]:
+        """Host-project sessions whose pose file can be read."""
+        manifest = self._manifest()
+        if manifest is None:
+            return []
+        poses = {p.asset_id: p for p in manifest.poses}
+        out: list[str] = []
+        for s in manifest.linked_sessions:
+            pa = poses.get(s.pose_asset_id)
+            if pa is None:
+                continue
+            try:
+                found = bool(pa.local_path and Path(pa.local_path).exists()) or (
+                    Path(pa.source_path).exists()
+                )
+            except OSError:
+                found = False
+            if found:
+                out.append(str(s.session_id))
+        return out
+
     def _on_pseudo_rows_done(
         self, rows: list[dict], fingerprint: str, token: int,
     ) -> None:
@@ -3021,8 +3055,39 @@ class BehaviorAnalyticsTab(QWidget):
             if not is_pseudo_behavior_id(r["behavior_id"])
         ]
         self._summary_rows.extend(rows)
+        # A session with nothing scored still gets a zero row per behavior, so
+        # "nothing scored" means no behavior row holds a bout.
+        if rows and not any(
+            float(r.get("n_bouts") or 0) > 0
+            for r in self._summary_rows
+            if not is_pseudo_behavior_id(r["behavior_id"])
+        ):
+            self._show_pose_only_measures(rows)
         self._summary_tab.rebuild()
         self._graphs_tab.update_graph()
+
+    def _show_pose_only_measures(self, rows: list[dict]) -> None:
+        """No behavior is scored: put the pose measures on screen.
+
+        Distance and ROI rows are unchecked in the behavior filter by default,
+        which would leave a project with pose but no scored behavior looking
+        empty.
+        """
+        pseudo = [
+            act for bid, _lbl, act in self._behavior_filter_actions
+            if is_pseudo_behavior_id(bid)
+        ]
+        if pseudo and not any(act.isChecked() for act in pseudo):
+            for act in pseudo:
+                act.blockSignals(True)
+                act.setChecked(True)
+                act.blockSignals(False)
+            self._update_behavior_filter_label()
+        n_sessions = len({r["session_id"] for r in rows})
+        self._status.setText(
+            f"No scored behaviors yet. Showing distance traveled and ROI time "
+            f"from pose for {n_sessions} session(s)."
+        )
 
     def _compute_pseudo_rows_background(self, session_ids: list[str]) -> list[dict]:
         """Worker thread: build the distance and ROI rows for *session_ids*.
@@ -13061,7 +13126,15 @@ class _BehaviorMotifWidget(QWidget):
             self._motif_graph_settings, "show_indiv_points",
             self._redraw_current_motif_panel, default=False,
         )
+        self._motif_behaviors_btn = QPushButton("Behaviors…")
+        self._motif_behaviors_btn.setToolTip(
+            "Choose which behaviors the transition, motif and HMM analyses use.\n"
+            "Only behaviors checked in the Analytics behavior filter are offered."
+        )
+        self._motif_behaviors_btn.clicked.connect(self._open_behaviors_dialog)
+
         top_row.addWidget(self._points_chk)
+        top_row.addWidget(self._motif_behaviors_btn)
         top_row.addWidget(self._motif_comparisons_btn)
         top_row.addWidget(self._motif_redraw_btn)
         top_row.addWidget(self._graph_size_btn)
@@ -13953,6 +14026,7 @@ class _BehaviorMotifWidget(QWidget):
         self._refresh_group_combos()
         self._rebuild_session_filter()
         self._refresh_hmm_facet()
+        self._update_behaviors_btn()
 
         # Redraw the restored HMM against the data that just loaded, so the
         # panel is populated on open instead of demanding a re-fit.
@@ -14053,20 +14127,127 @@ class _BehaviorMotifWidget(QWidget):
 
     # ── Shared helpers ────────────────────────────────────────────────
 
-    def _get_behavior_ids_and_names(
-        self,
-    ) -> tuple[list[str], list[str], dict[str, str]]:
-        bids: list[str] = []
-        bnames: list[str] = []
+    def _available_behaviors(self) -> list[tuple[str, str]]:
+        """(id, name) of every behavior the Analytics behavior filter lets through."""
+        out: list[tuple[str, str]] = []
+        selected = self._host._selected_behavior_ids()
         for b in self._host._behaviors.behaviors:
             bid = str(getattr(b, "behavior_id", "") or "").strip()
             if not bid or bid in {NO_BEHAVIOR_ID, DISTANCE_BEHAVIOR_ID}:
                 continue
-            if bid not in self._host._selected_behavior_ids():
+            if bid not in selected:
                 continue
-            bids.append(bid)
-            bnames.append(str(getattr(b, "name", "") or bid))
-        return bids, bnames, dict(zip(bids, bnames))
+            out.append((bid, str(getattr(b, "name", "") or bid)))
+        return out
+
+    def _excluded_behavior_ids(self) -> set[str]:
+        raw = getattr(self._settings, "excluded_behavior_ids", None) or []
+        return {str(b) for b in raw if str(b).strip()}
+
+    def _get_behavior_ids_and_names(
+        self,
+    ) -> tuple[list[str], list[str], dict[str, str]]:
+        excluded = self._excluded_behavior_ids()
+        pairs = [(bid, name) for bid, name in self._available_behaviors()
+                 if bid not in excluded]
+        bids = [bid for bid, _ in pairs]
+        bnames = [name for _, name in pairs]
+        return bids, bnames, dict(pairs)
+
+    def _update_behaviors_btn(self) -> None:
+        """Show how many of the offered behaviors are in use, when not all are."""
+        available = self._available_behaviors()
+        excluded = self._excluded_behavior_ids()
+        used = sum(1 for bid, _ in available if bid not in excluded)
+        if used == len(available):
+            self._motif_behaviors_btn.setText("Behaviors…")
+        else:
+            self._motif_behaviors_btn.setText(
+                f"Behaviors ({used}/{len(available)})…"
+            )
+
+    def _open_behaviors_dialog(self) -> None:
+        """Choose which behaviors the transition, motif and HMM analyses use."""
+        available = self._available_behaviors()
+        if not available:
+            QMessageBox.information(
+                self, "Behaviors",
+                "No behaviors are available. Load analytics data and check at\n"
+                "least one behavior in the Analytics behavior filter."
+            )
+            return
+        excluded = self._excluded_behavior_ids()
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Behaviors to Analyze")
+        layout = QVBoxLayout(dlg)
+        lbl = QLabel(
+            "Check the behaviors to include in the transition, motif and HMM "
+            "analyses. Bouts of unchecked behaviors are ignored, so the "
+            "checked behaviors on either side of one count as adjacent."
+        )
+        lbl.setWordWrap(True)
+        layout.addWidget(lbl)
+
+        list_w = QListWidget()
+        for bid, name in available:
+            it = QListWidgetItem(name)
+            it.setData(Qt.ItemDataRole.UserRole, bid)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(
+                Qt.CheckState.Unchecked if bid in excluded else Qt.CheckState.Checked
+            )
+            list_w.addItem(it)
+        layout.addWidget(list_w, 1)
+
+        def _set_all(state: Qt.CheckState) -> None:
+            for i in range(list_w.count()):
+                list_w.item(i).setCheckState(state)
+
+        sel_row = QHBoxLayout()
+        sel_all_btn = QPushButton("Select All")
+        sel_none_btn = QPushButton("Select None")
+        sel_all_btn.clicked.connect(lambda: _set_all(Qt.CheckState.Checked))
+        sel_none_btn.clicked.connect(lambda: _set_all(Qt.CheckState.Unchecked))
+        sel_row.addWidget(sel_all_btn)
+        sel_row.addWidget(sel_none_btn)
+        sel_row.addStretch(1)
+        layout.addLayout(sel_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, dlg
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        offered = {bid for bid, _ in available}
+        unchecked = {
+            str(list_w.item(i).data(Qt.ItemDataRole.UserRole))
+            for i in range(list_w.count())
+            if list_w.item(i).checkState() != Qt.CheckState.Checked
+        }
+        if len(offered - unchecked) < 2:
+            QMessageBox.information(
+                self, "Behaviors",
+                "Check at least two behaviors. Relationships need a pair."
+            )
+            return
+        # Exclusions of behaviors hidden by the Analytics filter are kept, so
+        # they still apply when those behaviors are shown again.
+        new_excluded = (excluded - offered) | unchecked
+        if new_excluded == excluded:
+            return
+        self._settings.excluded_behavior_ids = sorted(new_excluded)
+        self._save_settings()
+        self._update_behaviors_btn()
+        self._status_lbl.setText(
+            f"Analyzing {len(offered - unchecked)} of {len(offered)} behaviors. "
+            "Re-run an analysis to apply it."
+        )
 
     def _get_sequences_for_analysis(
         self,

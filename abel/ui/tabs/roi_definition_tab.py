@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -942,8 +943,14 @@ class ROIDefinitionTab(QWidget):
         roi_note.setWordWrap(True)
         roi_note.setStyleSheet("font-size: 11px; color: #78909C;")
         roi_count_form.addRow(roi_note)
+        # Says how the millimeter sizes resolve for the session on screen.
+        self._roi_scale_label = QLabel("")
+        self._roi_scale_label.setWordWrap(True)
+        self._roi_scale_label.setVisible(False)
+        roi_count_form.addRow(self._roi_scale_label)
 
         # Container for dynamically generated per-ROI spinbox groups
+        self._roi_mm_spins: list[tuple[QDoubleSpinBox, QDoubleSpinBox]] = []
         self._roi_spinbox_groups: list[tuple[QSpinBox, QSpinBox, QSpinBox, QSpinBox]] = []
         self._roi_boxes: list[QGroupBox] = []
         # Authoritative per-slot ROI shape dicts (rect/circle/polygon).  The
@@ -1471,6 +1478,7 @@ class ROIDefinitionTab(QWidget):
             if item.widget():
                 item.widget().setParent(None)
         self._roi_spinbox_groups = []
+        self._roi_mm_spins = []
         self._roi_boxes = []
 
         # Resize the shape list to n slots, preserving existing shapes.
@@ -1508,6 +1516,30 @@ class ROIDefinitionTab(QWidget):
             form.addRow("width:", sw)
             form.addRow("height:", sh)
 
+            mm_w = QDoubleSpinBox()
+            mm_h = QDoubleSpinBox()
+            for sp, off_text in ((mm_w, "off"), (mm_h, "keep shape")):
+                sp.setRange(0.0, 5000.0)
+                sp.setDecimals(1)
+                sp.setSingleStep(5.0)
+                sp.setSuffix(" mm")
+                sp.setSpecialValueText(off_text)
+                sp.valueChanged.connect(lambda _val, _i=idx: self._on_roi_mm_changed(_i))
+            mm_w.setToolTip(
+                "Real width of this zone (the diameter, for a circle).\n"
+                "The drawn shape sets where the zone sits. Its size is then set\n"
+                "for each session from that session's pixel scale, so the zone\n"
+                "covers the same area when the camera distance differs.\n"
+                "Applies to every subject. 0 turns it off."
+            )
+            mm_h.setToolTip(
+                "Real height of this zone. 0 keeps the drawn proportions.\n"
+                "Not used for a circle."
+            )
+            form.addRow("width (mm):", mm_w)
+            form.addRow("height (mm):", mm_h)
+
+            self._roi_mm_spins.append((mm_w, mm_h))
             self._roi_spinbox_groups.append((sx, sy, sw, sh))
             self._roi_boxes.append(box)
             self._roi_spins_layout.addWidget(box)
@@ -1621,6 +1653,13 @@ class ROIDefinitionTab(QWidget):
             target_zones = [target_zones]
 
         self._load_target_zones(target_zones)
+        self._load_mm_sizes()
+        if is_subject and subject_id:
+            # Show the zones at the size this session resolves to.
+            self._load_target_zones(
+                self._rois.apply_mm_sizes(self._project_root, list(self._roi_shapes), subject_id)
+            )
+        self._refresh_mm_state()
         self._set_roi_spins(
             (self._crop_x, self._crop_y, self._crop_w, self._crop_h),
             src.get("subject_crop", {}),
@@ -1643,6 +1682,11 @@ class ROIDefinitionTab(QWidget):
         if index >= len(self._roi_spinbox_groups):
             return
         shape = roi_geometry.normalize_roi(roi)
+        sized = self._mm_sized(index, shape)
+        if sized != shape:
+            # The slot has a size in mm: keep where it was drawn, snap the size.
+            shape = sized
+            self._canvas.set_roi_at(index, shape)
         if index < len(self._roi_shapes):
             self._roi_shapes[index] = shape
         grp = self._roi_spinbox_groups[index]
@@ -1650,6 +1694,108 @@ class ROIDefinitionTab(QWidget):
         self._set_roi_spins(grp, shape)
         self._block_all_roi_spins(False)
         self._current_subject_dirty = True
+
+    # ── ROI sizes in millimeters ──────────────────────────────────────
+
+    def _scale_key(self) -> str:
+        """Key of the session whose pixel scale sizes the zones on screen."""
+        if self._scope.currentData() != "subject":
+            return ""
+        return self._current_subject_id()
+
+    def _mm_sized(self, index: int, shape: dict) -> dict:
+        """*shape* at slot *index*'s millimeter size for the current session."""
+        if not self._project_root:
+            return shape
+        sizes = self._rois.zone_sizes_mm(self._project_root)
+        w_mm, h_mm = sizes[index] if index < len(sizes) else (0.0, 0.0)
+        ppm = self._rois.pixels_per_mm_for_key(self._project_root, self._scale_key())
+        if w_mm <= 0 or not ppm:
+            return shape
+        return roi_geometry.resize_roi(shape, w_mm * ppm, h_mm * ppm)
+
+    def _load_mm_sizes(self) -> None:
+        if not self._project_root:
+            return
+        sizes = self._rois.zone_sizes_mm(self._project_root)
+        for i, (mm_w, mm_h) in enumerate(self._roi_mm_spins):
+            w_mm, h_mm = sizes[i] if i < len(sizes) else (0.0, 0.0)
+            for sp, val in ((mm_w, w_mm), (mm_h, h_mm)):
+                sp.blockSignals(True)
+                sp.setValue(val)
+                sp.blockSignals(False)
+
+    def _on_roi_mm_changed(self, index: int) -> None:
+        """A size in mm was edited: store it and resize the zone on screen."""
+        if not self._project_root or index >= len(self._roi_mm_spins):
+            return
+        mm_w, mm_h = self._roi_mm_spins[index]
+        self._rois.set_zone_size_mm(
+            self._project_root, index, mm_w.value(), mm_h.value()
+        )
+        if index < len(self._roi_shapes):
+            sized = self._mm_sized(index, self._roi_shapes[index])
+            if sized != self._roi_shapes[index]:
+                self._roi_shapes[index] = sized
+                self._block_all_roi_spins(True)
+                self._set_roi_spins(self._roi_spinbox_groups[index], sized)
+                self._block_all_roi_spins(False)
+                self._canvas.set_roi_at(index, sized)
+                self._current_subject_dirty = True
+        self._refresh_mm_state()
+
+    def _refresh_mm_state(self) -> None:
+        """Lock pixel sizes that mm sizes control, and say how they resolve."""
+        if not self._project_root:
+            self._roi_scale_label.setVisible(False)
+            return
+        sizes = self._rois.zone_sizes_mm(self._project_root)
+        key = self._scale_key()
+        ppm = self._rois.pixels_per_mm_for_key(self._project_root, key)
+        for i, (_sx, _sy, sw, sh) in enumerate(self._roi_spinbox_groups):
+            locked = bool(ppm) and i < len(sizes) and sizes[i][0] > 0
+            sw.setEnabled(not locked)
+            sh.setEnabled(not locked)
+            if i < len(self._roi_mm_spins):
+                shape = self._roi_shapes[i] if i < len(self._roi_shapes) else {}
+                # Height needs a width to go with, and a circle has only one.
+                self._roi_mm_spins[i][1].setEnabled(
+                    self._roi_mm_spins[i][0].value() > 0
+                    and roi_geometry.roi_shape(shape) != "circle"
+                )
+        if not any(w > 0 for w, _h in sizes):
+            self._roi_scale_label.setVisible(False)
+            return
+        # The subject list already holds every session key; only read the
+        # manifest when the list is not built (project scope).
+        keys = [
+            str(self._subject_list.item(i).data(Qt.ItemDataRole.UserRole) or "")
+            for i in range(self._subject_list.count())
+        ]
+        keys = [k for k in keys if "::" in k] or [
+            f"{subj}::{sess}" for subj, sess in self._subject_sessions()
+        ]
+        missing = self._rois.sessions_missing_scale(self._project_root, keys)
+        warn = bool(missing) or (bool(key) and not ppm)
+        if key and ppm:
+            text = f"This session: {ppm:.3f} px/mm. Sizes in mm are applied."
+        elif key:
+            text = (
+                "This session has no pixel scale, so its zones keep the drawn "
+                "pixel size."
+            )
+        else:
+            text = "Sizes in mm are applied to each session from its own pixel scale."
+        if missing:
+            text += (
+                f" {len(missing)} of {len(keys)} session(s) have no pixel scale. "
+                "Set it in Data Import."
+            )
+        self._roi_scale_label.setText(text)
+        self._roi_scale_label.setStyleSheet(
+            f"font-size: 11px; color: {'#FFB74D' if warn else '#78909C'};"
+        )
+        self._roi_scale_label.setVisible(True)
 
     def _on_canvas_crop_changed(self, roi: dict) -> None:
         """Canvas drag finished (subject crop): push result to spinboxes."""

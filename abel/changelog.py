@@ -7,10 +7,21 @@ entry here and update ``VERSION_DATE`` to that release's date.
 from __future__ import annotations
 
 # Date of the current ``abel.__version__`` release.
-VERSION_DATE = "December 18, 2026"
+VERSION_DATE = "December 25, 2026"
 
 # (version, date, [bullet lines]), newest first.
 CHANGELOG: list[tuple[str, str, list[str]]] = [
+    ("0.41.0", "December 25, 2026", [
+        "New: Behavior Analytics shows Distance Traveled and Time in ROI from pose alone. No feature extraction, model or scored behavior is needed. Import videos and pose, then press Refresh Analytics.",
+        "When no behavior is scored yet, Distance Traveled and the ROI rows are ticked in the behavior filter for you. A project with no behaviors defined now loads too. Before, it stopped at 'No behaviors defined'.",
+        "New: ROI size in millimeters. Each zone on the ROI tab has width (mm) and height (mm) boxes. The drawn shape sets where the zone sits. Its size is then set for each session from that session's own pixel scale, so the zone covers the same area when the camera distance differs.",
+        "For a circle the width is the diameter. A height of 0 keeps the drawn proportions. A session with no pixel scale keeps its drawn pixel size, and the ROI tab says how many sessions have none.",
+        "Millimeter sizes apply everywhere a zone is used: feature extraction, the ROI keypoint mask, clip metrics and Analytics. In a project that uses them, changing a session's pixel scale rebuilds its ROI features.",
+        "New: behavior presets for more assays. There are now 12: Standard Rodent, Open Field, Elevated Plus Maze, Fear Conditioning, Novelty Suppressed Feeding, Novel Object Recognition, Three-Chamber Social, Social Interaction, Predator Odor (TMT), Home Cage, Paw Nociception, and Scruff, Pinch and Splash.",
+        "Changed: the Elevated Plus Maze preset adds Protected Stretch Attend and Freeze. Fear Conditioning adds Shocked. Novelty Suppressed Feeding adds Sniff and Freeze.",
+        "New: the Relationships panel can leave chosen behaviors out of the transition, motif and HMM analyses. The choice is saved with the project. A behavior added later is included by default.",
+        "Fixed: the distance and ROI cache did not refresh when a session's pixel scale changed, so Distance Traveled could keep the old scale. It rebuilds once after this update.",
+    ]),
     ("0.40.0", "December 18, 2026", [
         "New: Check Selected and Uncheck Selected buttons above the session list in Behavior Analytics. Highlight rows with Ctrl+click or Shift+click, then check or uncheck them all at once.",
         "Changed: the Auto-Group by Session Type and Assign Factor to Selected buttons moved down to the row with the move up and move down buttons.",

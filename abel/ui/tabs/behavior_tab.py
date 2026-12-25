@@ -100,7 +100,7 @@ class BehaviorTab(QWidget):
         # Size from the font, not fixed pixels, so the names stay readable under
         # Windows display scaling.
         self._preset_combo.setMinimumWidth(
-            self.fontMetrics().horizontalAdvance("Elevated Plus Maze") + 40
+            self.fontMetrics().horizontalAdvance("Novelty Suppressed Feeding") + 40
         )
         self._preset_combo.currentIndexChanged.connect(self._on_preset_selection_changed)
 

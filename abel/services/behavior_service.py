@@ -223,15 +223,475 @@ _BEHAVIOR_LIBRARY: dict[str, dict] = {
         "exclusion_criteria": "Sniffing or touching the pellet without biting; carrying without chewing; grooming beside the food.",
         "min_duration_sec": 0.5, "color": "#C0392B", "keyboard_shortcut": "e", "review_priority": 1,
     },
+    "explore": {
+        "name": "Explore", "short_name": "expl",
+        "description": "Locomotion and scanning of the arena.",
+        "operational_definition": (
+            "The animal moves through the arena or scans it with head and body movements, without rearing, grooming or freezing."
+        ),
+        "inclusion_criteria": "Walking, turning or head scanning with all four paws on the floor.",
+        "exclusion_criteria": "Rearing; grooming; freezing; digging; contact with a scored object.",
+        "min_duration_sec": 0.5, "color": "#F5A623", "keyboard_shortcut": "x", "review_priority": 3,
+    },
+    "supported_rear": {
+        "name": "Supported Rear", "short_name": "srear",
+        "description": "Rear with the forepaws on a wall.",
+        "operational_definition": (
+            "The animal raises its forebody with one or both forepaws braced against the arena wall."
+        ),
+        "inclusion_criteria": "Forepaws off the floor and at least one on the wall; trunk raised.",
+        "exclusion_criteria": "Rears away from the wall with no forepaw contact (score as Unsupported Rear); sniffing the wall with forepaws down.",
+        "min_duration_sec": 0.5, "color": "#7ED321", "keyboard_shortcut": "r", "review_priority": 2,
+    },
+    "unsupported_rear": {
+        "name": "Unsupported Rear", "short_name": "urear",
+        "description": "Free-standing rear away from the walls.",
+        "operational_definition": (
+            "The animal raises its forebody on its hindlimbs with both forepaws in the air and no contact with a wall."
+        ),
+        "inclusion_criteria": "Both forepaws off the floor and touching nothing; trunk raised toward vertical.",
+        "exclusion_criteria": "Any forepaw contact with a wall (score as Supported Rear); upright grooming.",
+        "min_duration_sec": 0.5, "color": "#417505", "keyboard_shortcut": "u", "review_priority": 1,
+    },
+    "rear_wall": {
+        "name": "Rear Wall", "short_name": "rwall",
+        "description": "Rear against a chamber wall.",
+        "operational_definition": (
+            "The animal raises its forebody with the forepaws on a chamber wall, away from the cups."
+        ),
+        "inclusion_criteria": "Forepaws off the floor and on a wall; trunk raised.",
+        "exclusion_criteria": "Forepaws on a cup (score as Climb); sniffing a cup.",
+        "min_duration_sec": 0.5, "color": "#7ED321", "keyboard_shortcut": "r", "review_priority": 2,
+    },
+    "escape_jump": {
+        "name": "Escape Jump", "short_name": "ejump",
+        "description": "Jump directed at the top of the arena wall.",
+        "operational_definition": (
+            "The animal launches upward with all four paws off the floor, usually at a wall or corner, as if to leave the arena."
+        ),
+        "inclusion_criteria": "All four paws leave the floor in a vertical leap.",
+        "exclusion_criteria": "Rearing with hindpaws down; startle hops with no upward launch.",
+        "min_duration_sec": 0.5, "color": "#D0021B", "keyboard_shortcut": "j", "review_priority": 1,
+    },
+    "protected_stretch_attend": {
+        "name": "Protected Stretch Attend", "short_name": "psap",
+        "description": "Stretch-attend posture from the center or a closed arm.",
+        "operational_definition": (
+            "A stretch-attend posture (body elongated and low, hindpaws planted) held while the hindquarters remain in the center square or a closed arm."
+        ),
+        "inclusion_criteria": "Stretch-attend criteria met with the hindquarters in the center platform or a closed arm.",
+        "exclusion_criteria": "Stretch attends with the hindquarters on an open arm.",
+        "min_duration_sec": 0.3, "color": "#7B1FA2", "keyboard_shortcut": "t", "review_priority": 1,
+    },
+    "shocked": {
+        "name": "Shocked", "short_name": "shock",
+        "description": "Response during footshock.",
+        "operational_definition": (
+            "The burst of running, jumping or flinching that occurs while the footshock is delivered."
+        ),
+        "inclusion_criteria": "Vigorous movement that starts with shock onset and ends shortly after shock offset.",
+        "exclusion_criteria": "Darting or running outside the shock period.",
+        "min_duration_sec": 0.5, "color": "#FF6F00", "keyboard_shortcut": "k", "review_priority": 1,
+    },
+    "sniff": {
+        "name": "Sniff", "short_name": "sniff",
+        "description": "Sniffing the food or stimulus.",
+        "operational_definition": (
+            "The nose is directed at and close to the food or stimulus, with visible sniffing, without biting."
+        ),
+        "inclusion_criteria": "Nose within about a head length of the food or stimulus and pointed at it.",
+        "exclusion_criteria": "Biting or chewing (score as Eat); sniffing the floor or walls away from the stimulus.",
+        "min_duration_sec": 0.5, "color": "#00ACC1", "keyboard_shortcut": "s", "review_priority": 1,
+    },
+    "approach_familiar": {
+        "name": "Approach Familiar", "short_name": "appf",
+        "description": "Directed approach to the familiar object.",
+        "operational_definition": (
+            "Oriented locomotion that reduces the distance to the familiar object and ends near it."
+        ),
+        "inclusion_criteria": "Head pointed at the familiar object while the distance to it falls.",
+        "exclusion_criteria": "Passing the object without orienting to it; sniffing once at the object (score as Sniff Familiar).",
+        "min_duration_sec": 0.5, "color": "#F8B500", "keyboard_shortcut": "a", "review_priority": 1,
+    },
+    "approach_novel": {
+        "name": "Approach Novel", "short_name": "appn",
+        "description": "Directed approach to the novel object.",
+        "operational_definition": (
+            "Oriented locomotion that reduces the distance to the novel object and ends near it."
+        ),
+        "inclusion_criteria": "Head pointed at the novel object while the distance to it falls.",
+        "exclusion_criteria": "Passing the object without orienting to it; sniffing once at the object (score as Sniff Novel).",
+        "min_duration_sec": 0.5, "color": "#FF7043", "keyboard_shortcut": "q", "review_priority": 1,
+    },
+    "sniff_familiar": {
+        "name": "Sniff Familiar", "short_name": "snf",
+        "description": "Investigation of the familiar object.",
+        "operational_definition": (
+            "The nose is directed at the familiar object and within about a head length of it."
+        ),
+        "inclusion_criteria": "Nose pointed at and close to the familiar object, with or without contact.",
+        "exclusion_criteria": "Sitting or climbing on the object without the nose directed at it; rearing against it while looking elsewhere.",
+        "min_duration_sec": 0.5, "color": "#00ACC1", "keyboard_shortcut": "f", "review_priority": 1,
+    },
+    "sniff_novel": {
+        "name": "Sniff Novel", "short_name": "snn",
+        "description": "Investigation of the novel object.",
+        "operational_definition": (
+            "The nose is directed at the novel object and within about a head length of it."
+        ),
+        "inclusion_criteria": "Nose pointed at and close to the novel object, with or without contact.",
+        "exclusion_criteria": "Sitting or climbing on the object without the nose directed at it; rearing against it while looking elsewhere.",
+        "min_duration_sec": 0.5, "color": "#EC407A", "keyboard_shortcut": "n", "review_priority": 1,
+    },
+    "sniff_left_cup": {
+        "name": "Sniff Left Cup", "short_name": "snl",
+        "description": "Investigation of the left cup.",
+        "operational_definition": (
+            "The nose is directed at the left cup and within about a head length of it, with all paws off the cup."
+        ),
+        "inclusion_criteria": "Nose pointed at and close to the left cup.",
+        "exclusion_criteria": "Paws on the cup (score as Climb Left Cup); passing the cup without orienting to it.",
+        "min_duration_sec": 0.5, "color": "#00ACC1", "keyboard_shortcut": "a", "review_priority": 1,
+    },
+    "sniff_right_cup": {
+        "name": "Sniff Right Cup", "short_name": "snr",
+        "description": "Investigation of the right cup.",
+        "operational_definition": (
+            "The nose is directed at the right cup and within about a head length of it, with all paws off the cup."
+        ),
+        "inclusion_criteria": "Nose pointed at and close to the right cup.",
+        "exclusion_criteria": "Paws on the cup (score as Climb Right Cup); passing the cup without orienting to it.",
+        "min_duration_sec": 0.5, "color": "#EC407A", "keyboard_shortcut": "d", "review_priority": 1,
+    },
+    "climb_left_cup": {
+        "name": "Climb Left Cup", "short_name": "cll",
+        "description": "Climbing on the left cup.",
+        "operational_definition": (
+            "The animal has two or more paws on the left cup or is on top of it."
+        ),
+        "inclusion_criteria": "At least two paws on the left cup.",
+        "exclusion_criteria": "Sniffing the cup with all paws on the floor.",
+        "min_duration_sec": 0.5, "color": "#1565C0", "keyboard_shortcut": "q", "review_priority": 1,
+    },
+    "climb_right_cup": {
+        "name": "Climb Right Cup", "short_name": "clr",
+        "description": "Climbing on the right cup.",
+        "operational_definition": (
+            "The animal has two or more paws on the right cup or is on top of it."
+        ),
+        "inclusion_criteria": "At least two paws on the right cup.",
+        "exclusion_criteria": "Sniffing the cup with all paws on the floor.",
+        "min_duration_sec": 0.5, "color": "#AD1457", "keyboard_shortcut": "e", "review_priority": 1,
+    },
+    "allogroom": {
+        "name": "Allogroom", "short_name": "allo",
+        "description": "Grooming of the other animal.",
+        "operational_definition": (
+            "The animal licks or nibbles the fur of the other animal, usually at the head, neck or back."
+        ),
+        "inclusion_criteria": "Mouth on the other animal's fur with rhythmic licking or nibbling.",
+        "exclusion_criteria": "Sniffing without licking; self-grooming; biting attacks.",
+        "min_duration_sec": 0.5, "color": "#4DD0E1", "keyboard_shortcut": "l", "review_priority": 1,
+    },
+    "chase": {
+        "name": "Chase", "short_name": "chase",
+        "description": "Pursuit of the other animal.",
+        "operational_definition": (
+            "The animal runs after the other animal while it moves away, keeping a short following distance."
+        ),
+        "inclusion_criteria": "Both animals moving, with this animal following the other's path at speed.",
+        "exclusion_criteria": "Following at a walk with sniffing; both animals running with no leader.",
+        "min_duration_sec": 0.5, "color": "#E65100", "keyboard_shortcut": "c", "review_priority": 1,
+    },
+    "sniff_nose": {
+        "name": "Sniff Nose", "short_name": "snose",
+        "description": "Nose-to-nose or facial investigation.",
+        "operational_definition": (
+            "The nose is directed at and close to the other animal's nose, face or head."
+        ),
+        "inclusion_criteria": "Nose within about a head length of the other animal's head.",
+        "exclusion_criteria": "Sniffing the trunk or the anogenital region; allogrooming.",
+        "min_duration_sec": 0.5, "color": "#00ACC1", "keyboard_shortcut": "n", "review_priority": 1,
+    },
+    "sniff_body": {
+        "name": "Sniff Body", "short_name": "sbody",
+        "description": "Investigation of the other animal's trunk.",
+        "operational_definition": (
+            "The nose is directed at and close to the other animal's flank, back or belly."
+        ),
+        "inclusion_criteria": "Nose within about a head length of the other animal's trunk.",
+        "exclusion_criteria": "Sniffing the head or the anogenital region; allogrooming.",
+        "min_duration_sec": 0.5, "color": "#26A69A", "keyboard_shortcut": "b", "review_priority": 1,
+    },
+    "sniff_anogenital": {
+        "name": "Sniff Anogenital", "short_name": "sano",
+        "description": "Investigation of the other animal's anogenital region.",
+        "operational_definition": (
+            "The nose is directed at and close to the other animal's tail base or anogenital region."
+        ),
+        "inclusion_criteria": "Nose within about a head length of the other animal's tail base.",
+        "exclusion_criteria": "Sniffing the head or trunk; following from a distance.",
+        "min_duration_sec": 0.5, "color": "#5C6BC0", "keyboard_shortcut": "v", "review_priority": 1,
+    },
+    "attack": {
+        "name": "Attack", "short_name": "attack",
+        "description": "Biting attack on the other animal.",
+        "operational_definition": (
+            "A fast lunge at the other animal with biting, often followed by tumbling or wrestling."
+        ),
+        "inclusion_criteria": "Lunge with bite or bite attempt; wrestling that follows a bite.",
+        "exclusion_criteria": "Chasing without contact; upright boxing without a bite; allogrooming.",
+        "min_duration_sec": 0.5, "color": "#B71C1C", "keyboard_shortcut": "k", "review_priority": 1,
+    },
+    "boxing": {
+        "name": "Boxing", "short_name": "box",
+        "description": "Upright mutual sparring.",
+        "operational_definition": (
+            "Both animals stand upright on their hindlimbs facing each other and push or strike with the forepaws."
+        ),
+        "inclusion_criteria": "Both animals upright and facing, with forepaw contact.",
+        "exclusion_criteria": "One animal rearing alone; biting attacks.",
+        "min_duration_sec": 0.5, "color": "#8E24AA", "keyboard_shortcut": "x", "review_priority": 1,
+    },
+    "escape": {
+        "name": "Escape", "short_name": "esc",
+        "description": "Attempt to leave the cage.",
+        "operational_definition": (
+            "The animal jumps or climbs at the cage wall or lid as if to leave the cage."
+        ),
+        "inclusion_criteria": "Jumping at the wall or lid; climbing the cage wall.",
+        "exclusion_criteria": "Rearing against the wall; running from the other animal along the floor (score as Flee).",
+        "min_duration_sec": 0.5, "color": "#FF8F00", "keyboard_shortcut": "j", "review_priority": 1,
+    },
+    "dig": {
+        "name": "Dig", "short_name": "dig",
+        "description": "Digging in the bedding.",
+        "operational_definition": (
+            "The animal moves bedding with rapid alternating forepaw strokes, or kicks it back with the hindpaws."
+        ),
+        "inclusion_criteria": "Repeated forepaw or hindpaw strokes that move bedding.",
+        "exclusion_criteria": "Walking over bedding; sniffing the bedding with no paw strokes.",
+        "min_duration_sec": 0.5, "color": "#8B572A", "keyboard_shortcut": "i", "review_priority": 1,
+    },
+    "social_approach": {
+        "name": "Approach", "short_name": "appr",
+        "description": "Directed approach to the other animal.",
+        "operational_definition": (
+            "Oriented locomotion that reduces the distance to the other animal and ends near it."
+        ),
+        "inclusion_criteria": "Head pointed at the other animal while the distance to it falls.",
+        "exclusion_criteria": "Chasing a fleeing animal; passing by without orienting.",
+        "min_duration_sec": 0.5, "color": "#F8B500", "keyboard_shortcut": "a", "review_priority": 1,
+    },
+    "flee": {
+        "name": "Flee", "short_name": "flee",
+        "description": "Rapid retreat from the other animal.",
+        "operational_definition": (
+            "The animal runs away from the other animal, usually right after contact or an attack."
+        ),
+        "inclusion_criteria": "Fast locomotion that increases the distance to the other animal.",
+        "exclusion_criteria": "Walking away at ordinary speed; jumping at the cage wall or lid (score as Escape).",
+        "min_duration_sec": 0.5, "color": "#FBC02D", "keyboard_shortcut": "f", "review_priority": 1,
+    },
+    "sniff_tmt": {
+        "name": "Sniff TMT", "short_name": "stmt",
+        "description": "Investigation of the odor source.",
+        "operational_definition": (
+            "The nose is directed at and close to the TMT odor source."
+        ),
+        "inclusion_criteria": "Nose pointed at and within about a head length of the odor source.",
+        "exclusion_criteria": "Passing the source without orienting to it; freezing near it.",
+        "min_duration_sec": 0.5, "color": "#00ACC1", "keyboard_shortcut": "s", "review_priority": 1,
+    },
+    "wet_dog_shake": {
+        "name": "Wet Dog Shake", "short_name": "wds",
+        "description": "Rapid rotational shake of the head and trunk.",
+        "operational_definition": (
+            "A brief, fast side-to-side rotation of the head, neck and trunk, as a wet dog shakes."
+        ),
+        "inclusion_criteria": "Whole-trunk rotational shake lasting a fraction of a second.",
+        "exclusion_criteria": "Head shakes without trunk rotation; grooming strokes; scratching.",
+        "min_duration_sec": 0.1, "color": "#3949AB", "keyboard_shortcut": "o", "review_priority": 1,
+    },
+    "lick_paw": {
+        "name": "Lick Paw", "short_name": "lick",
+        "description": "Licking of the stimulated paw.",
+        "operational_definition": (
+            "The animal brings the stimulated paw to its mouth and licks or bites it."
+        ),
+        "inclusion_criteria": "Mouth in contact with the stimulated paw.",
+        "exclusion_criteria": "Face grooming with the forepaws; licking of other body parts.",
+        "min_duration_sec": 0.5, "color": "#00ACC1", "keyboard_shortcut": "l", "review_priority": 1,
+    },
+    "paw_flick": {
+        "name": "Paw Flick", "short_name": "flick",
+        "description": "Fast withdrawal of the paw.",
+        "operational_definition": (
+            "A single rapid lift or flick of the stimulated paw away from the surface or stimulus."
+        ),
+        "inclusion_criteria": "Abrupt withdrawal of the paw, returning within about a second.",
+        "exclusion_criteria": "Lifting the paw to step; repeated shaking (score as Paw Shake).",
+        "min_duration_sec": 0.1, "color": "#F5A623", "keyboard_shortcut": "f", "review_priority": 1,
+    },
+    "paw_guarding": {
+        "name": "Paw Guarding", "short_name": "guard",
+        "description": "Holding the paw off the surface.",
+        "operational_definition": (
+            "The animal holds the stimulated paw raised or tucked against the body, bearing no weight on it."
+        ),
+        "inclusion_criteria": "Paw kept off the surface while the animal is otherwise still or moving on three limbs.",
+        "exclusion_criteria": "The swing phase of a normal step; licking the paw.",
+        "min_duration_sec": 0.5, "color": "#7B1FA2", "keyboard_shortcut": "u", "review_priority": 1,
+    },
+    "jump": {
+        "name": "Jump", "short_name": "jump",
+        "description": "Jump with all paws off the surface.",
+        "operational_definition": (
+            "The animal launches off the surface with all four paws in the air."
+        ),
+        "inclusion_criteria": "All four paws leave the surface.",
+        "exclusion_criteria": "Rearing with the hindpaws down; a single paw flick.",
+        "min_duration_sec": 0.1, "color": "#D0021B", "keyboard_shortcut": "j", "review_priority": 1,
+    },
+    "shudder": {
+        "name": "Shudder", "short_name": "shud",
+        "description": "Brief whole-body tremor.",
+        "operational_definition": (
+            "A short, fast tremor of the trunk without the rotation of a wet dog shake."
+        ),
+        "inclusion_criteria": "Visible whole-body tremor lasting a fraction of a second.",
+        "exclusion_criteria": "Rotational wet dog shakes; tremor limited to one paw.",
+        "min_duration_sec": 0.1, "color": "#3949AB", "keyboard_shortcut": "d", "review_priority": 1,
+    },
+    "stimulus_hand": {
+        "name": "Stimulus (hand in frame)", "short_name": "stim",
+        "description": "The experimenter's hand or stimulus is in view.",
+        "operational_definition": (
+            "The experimenter's hand or the stimulus applicator is visible in the frame."
+        ),
+        "inclusion_criteria": "Any part of the hand or applicator in the frame.",
+        "exclusion_criteria": "Shadows or reflections with no hand in the frame.",
+        "min_duration_sec": 0.1, "color": "#9E9E9E", "keyboard_shortcut": "h", "review_priority": 3,
+    },
+    "paw_shake": {
+        "name": "Paw Shake", "short_name": "pshake",
+        "description": "Repeated shaking of the paw.",
+        "operational_definition": (
+            "The animal shakes the stimulated paw in the air several times in quick succession."
+        ),
+        "inclusion_criteria": "Two or more rapid shakes of the raised paw.",
+        "exclusion_criteria": "A single withdrawal (score as Paw Flick); tremor with the paw resting on the surface.",
+        "min_duration_sec": 0.1, "color": "#FF7043", "keyboard_shortcut": "s", "review_priority": 1,
+    },
+    "front_paw_tremor": {
+        "name": "Front Paw Tremor", "short_name": "fpt",
+        "description": "Fine tremor of the forepaws.",
+        "operational_definition": (
+            "Fast, low-amplitude trembling of one or both forepaws, in the air or resting on the surface."
+        ),
+        "inclusion_criteria": "Visible fine oscillation of a forepaw.",
+        "exclusion_criteria": "Grooming strokes; deliberate paw shakes.",
+        "min_duration_sec": 0.1, "color": "#8D6E63", "keyboard_shortcut": "t", "review_priority": 1,
+    },
+    "ambulate": {
+        "name": "Ambulate", "short_name": "amb",
+        "description": "Ambulation across the arena.",
+        "operational_definition": (
+            "Coordinated stepping that moves the body across the arena."
+        ),
+        "inclusion_criteria": "Sustained translation of the centroid with a stepping gait.",
+        "exclusion_criteria": "Turning in place; rearing; darting at high speed.",
+        "min_duration_sec": 0.5, "color": "#F5A623", "keyboard_shortcut": "w", "review_priority": 3,
+    },
+    "scruffed": {
+        "name": "Scruffed", "short_name": "scruff",
+        "description": "The animal is held by the scruff.",
+        "operational_definition": (
+            "The experimenter holds the animal by the skin of the neck, from the grip to the release."
+        ),
+        "inclusion_criteria": "Hand closed on the scruff with the animal restrained or lifted.",
+        "exclusion_criteria": "The hand in the frame without a grip; tail pinch.",
+        "min_duration_sec": 0.1, "color": "#6D4C41", "keyboard_shortcut": "c", "review_priority": 1,
+    },
+    "pinched": {
+        "name": "Pinched", "short_name": "pinch",
+        "description": "The tail pinch is applied.",
+        "operational_definition": (
+            "The pinch is on the animal's tail, from application to release."
+        ),
+        "inclusion_criteria": "The pinch device or fingers closed on the tail.",
+        "exclusion_criteria": "The hand in the frame without tail contact; scruffing.",
+        "min_duration_sec": 0.1, "color": "#C62828", "keyboard_shortcut": "p", "review_priority": 1,
+    },
+    "struggle": {
+        "name": "Struggle", "short_name": "strug",
+        "description": "Vigorous movement against restraint.",
+        "operational_definition": (
+            "Twisting, kicking or pulling of the trunk and limbs while the animal is held or pinched."
+        ),
+        "inclusion_criteria": "Forceful trunk or limb movement during restraint.",
+        "exclusion_criteria": "Hanging still while held; running after release.",
+        "min_duration_sec": 0.1, "color": "#EF6C00", "keyboard_shortcut": "s", "review_priority": 1,
+    },
+    "escape_attempt": {
+        "name": "Escape Attempt", "short_name": "eatt",
+        "description": "Attempt to leave the arena.",
+        "operational_definition": (
+            "The animal jumps or climbs at the arena wall as if to leave the arena."
+        ),
+        "inclusion_criteria": "Jumping at the wall; climbing with the hindpaws off the floor.",
+        "exclusion_criteria": "Rearing against the wall with the hindpaws down.",
+        "min_duration_sec": 0.1, "color": "#FF8F00", "keyboard_shortcut": "e", "review_priority": 1,
+    },
+    "splash": {
+        "name": "Splash", "short_name": "splash",
+        "description": "The splash is delivered.",
+        "operational_definition": (
+            "The moment the liquid is sprayed onto the animal's coat."
+        ),
+        "inclusion_criteria": "The spray visible on or reaching the animal.",
+        "exclusion_criteria": "Grooming that follows the splash (score as Groom).",
+        "min_duration_sec": 0.1, "color": "#0288D1", "keyboard_shortcut": "l", "review_priority": 1,
+    },
 }
 
 _BUILTIN_PRESETS: dict[str, list[str]] = {
     "Standard Rodent": ["rear", "groom", "walk"],
+    "Open Field": [
+        "walk", "supported_rear", "unsupported_rear", "groom", "freeze", "escape_jump",
+    ],
     "Elevated Plus Maze": [
         "rear", "groom", "walk", "head_dip", "protected_head_dip", "stretch_attend",
+        "protected_stretch_attend", "freeze",
     ],
-    "Fear Conditioning": ["rear", "groom", "walk", "freeze", "dart"],
-    "Novelty Suppressed Feeding": ["rear", "groom", "walk", "approach", "eat"],
+    "Fear Conditioning": ["rear", "groom", "walk", "freeze", "shocked", "dart"],
+    "Novelty Suppressed Feeding": [
+        "rear", "groom", "walk", "approach", "sniff", "eat", "freeze",
+    ],
+    "Novel Object Recognition": [
+        "approach_familiar", "approach_novel", "sniff_familiar", "sniff_novel",
+        "rear", "groom", "explore",
+    ],
+    "Three-Chamber Social": [
+        "sniff_left_cup", "sniff_right_cup", "climb_left_cup", "climb_right_cup",
+        "groom", "rear_wall",
+    ],
+    "Social Interaction": [
+        "allogroom", "groom", "chase", "sniff_nose", "sniff_body", "sniff_anogenital",
+        "attack", "rear", "boxing", "escape", "dig", "social_approach", "flee", "freeze",
+    ],
+    "Predator Odor (TMT)": [
+        "rear", "groom", "dig", "freeze", "sniff_tmt", "explore", "wet_dog_shake",
+    ],
+    "Home Cage": ["rear", "groom", "dig", "wet_dog_shake"],
+    "Paw Nociception": [
+        "rear", "lick_paw", "paw_flick", "paw_guarding", "groom", "jump", "shudder",
+        "stimulus_hand", "paw_shake", "front_paw_tremor",
+    ],
+    "Scruff, Pinch and Splash": [
+        "rear", "dig", "groom", "dart", "ambulate", "freeze", "wet_dog_shake",
+        "scruffed", "pinched", "struggle", "escape_attempt", "splash",
+    ],
 }
 
 

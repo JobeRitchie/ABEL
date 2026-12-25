@@ -292,7 +292,30 @@ class FeaturePrepService:
                     sig["roi_mask_zones"] = roi_path.read_text(encoding="utf-8") if roi_path.exists() else ""
                 except Exception:
                     sig["roi_mask_zones"] = ""
+                scales = cls._roi_mm_scale_signature(project_root)
+                if scales:
+                    sig["roi_mm_scales"] = scales
         return cls._hash(sig)
+
+    @staticmethod
+    def _roi_mm_scale_signature(project_root: Path) -> dict:
+        """Session pixel scales, when ROI sizes are given in millimeters.
+
+        Such a zone's pixel size follows each session's calibration, so
+        recalibrating a session changes its ROI without touching the ROI file.
+        Empty for a project with pixel-sized zones, so its caches stay valid.
+        """
+        from abel.services.roi_service import ROIService, session_pixel_scales  # noqa: PLC0415
+
+        try:
+            if not ROIService().uses_mm_sizes(project_root):
+                return {}
+            return {
+                sid: round(float(ppm), 6)
+                for sid, ppm in sorted(session_pixel_scales(project_root).items())
+            }
+        except Exception:
+            return {}
 
     @staticmethod
     def _smoothing_signature(project_root: Path) -> dict:
@@ -349,6 +372,9 @@ class FeaturePrepService:
         smoothing = cls._smoothing_signature(project_root)
         if smoothing:
             sig["smoothing"] = smoothing
+        scales = cls._roi_mm_scale_signature(project_root)
+        if scales:
+            sig["roi_mm_scales"] = scales
         return cls._hash(sig)
 
     @staticmethod

@@ -75,7 +75,9 @@ def test_fingerprint_tracks_pose_files_rois_and_prechop(tmp_path: Path) -> None:
     roi_path.write_text("roi_count: 1\n", encoding="utf-8")
 
     prechop = {"s1": 0}
+    scale = {"s1": 2.0}
     host = SimpleNamespace(
+        _pixels_per_mm_for_session=lambda sid: scale[sid],
         _project_root=tmp_path,
         _project_fps=lambda: 30.0,
         _session_fps=lambda _sid: 30.0,
@@ -93,6 +95,11 @@ def test_fingerprint_tracks_pose_files_rois_and_prechop(tmp_path: Path) -> None:
     prechop["s1"] = 0
     assert fp() == baseline, "restoring the prechop must restore the fingerprint"
 
+    # The scale sets the distance unit and the size of an ROI given in mm.
+    scale["s1"] = 3.0
+    assert fp() != baseline, "a pixel-scale change must invalidate the rows"
+    scale["s1"] = 2.0
+
     roi_path.write_text(
         "roi_count: 2\nproject_rois:\n  target_zones:\n    - {x: 1, y: 1, w: 9, h: 9}\n",
         encoding="utf-8",
@@ -107,6 +114,7 @@ def test_fingerprint_survives_a_session_without_pose(tmp_path: Path) -> None:
         _project_fps=lambda: 30.0,
         _session_fps=lambda _sid: 30.0,
         _pose_path_for_session=lambda sid: None,
+        _pixels_per_mm_for_session=lambda sid: None,
         _analysis_prechop_for_session=lambda sid: 0,
     )
 

@@ -35,22 +35,56 @@ def _names(service: BehaviorService) -> list[str]:
 def test_builtin_presets_have_the_documented_behaviors(svc: BehaviorService) -> None:
     expected = {
         "Standard Rodent": ["Rear", "Groom", "Walk"],
+        "Open Field": [
+            "Walk", "Supported Rear", "Unsupported Rear", "Groom", "Freeze", "Escape Jump",
+        ],
         "Elevated Plus Maze": [
             "Rear", "Groom", "Walk", "Head Dip", "Protected Head Dip", "Stretch Attend",
+            "Protected Stretch Attend", "Freeze",
         ],
-        "Fear Conditioning": ["Rear", "Groom", "Walk", "Freeze", "Dart"],
-        "Novelty Suppressed Feeding": ["Rear", "Groom", "Walk", "Approach", "Eat"],
+        "Fear Conditioning": ["Rear", "Groom", "Walk", "Freeze", "Shocked", "Dart"],
+        "Novelty Suppressed Feeding": [
+            "Rear", "Groom", "Walk", "Approach", "Sniff", "Eat", "Freeze",
+        ],
+        "Novel Object Recognition": [
+            "Approach Familiar", "Approach Novel", "Sniff Familiar", "Sniff Novel",
+            "Rear", "Groom", "Explore",
+        ],
+        "Three-Chamber Social": [
+            "Sniff Left Cup", "Sniff Right Cup", "Climb Left Cup", "Climb Right Cup",
+            "Groom", "Rear Wall",
+        ],
+        "Social Interaction": [
+            "Allogroom", "Groom", "Chase", "Sniff Nose", "Sniff Body", "Sniff Anogenital",
+            "Attack", "Rear", "Boxing", "Escape", "Dig", "Approach", "Flee", "Freeze",
+        ],
+        "Predator Odor (TMT)": [
+            "Rear", "Groom", "Dig", "Freeze", "Sniff TMT", "Explore", "Wet Dog Shake",
+        ],
+        "Home Cage": ["Rear", "Groom", "Dig", "Wet Dog Shake"],
+        "Paw Nociception": [
+            "Rear", "Lick Paw", "Paw Flick", "Paw Guarding", "Groom", "Jump", "Shudder",
+            "Stimulus (hand in frame)", "Paw Shake", "Front Paw Tremor",
+        ],
+        "Scruff, Pinch and Splash": [
+            "Rear", "Dig", "Groom", "Dart", "Ambulate", "Freeze", "Wet Dog Shake",
+            "Scruffed", "Pinched", "Struggle", "Escape Attempt", "Splash",
+        ],
     }
     assert svc.preset_names() == list(expected)
     for preset, names in expected.items():
-        assert [d["name"] for d in svc.preset_definitions(preset)] == names
+        defs = svc.preset_definitions(preset)
+        assert [d["name"] for d in defs] == names
+        # One key per behavior inside a preset, or apply_preset drops a shortcut.
+        keys = [d["keyboard_shortcut"] for d in defs if d["keyboard_shortcut"]]
+        assert len(keys) == len(set(keys)), preset
 
 
 def test_apply_preset_adds_behaviors_with_definitions(svc: BehaviorService) -> None:
     added = svc.apply_preset("Fear Conditioning")
 
-    assert added == 5
-    assert _names(svc) == ["No Behavior", "Rear", "Groom", "Walk", "Freeze", "Dart"]
+    assert added == 6
+    assert _names(svc) == ["No Behavior", "Rear", "Groom", "Walk", "Freeze", "Shocked", "Dart"]
     freeze = next(b for b in svc.behaviors if b.name == "Freeze")
     assert freeze.operational_definition
     assert freeze.min_duration_sec == 1.0
@@ -66,10 +100,11 @@ def test_applying_a_second_preset_does_not_duplicate_shared_behaviors(svc: Behav
     svc.apply_preset("Standard Rodent")
     added = svc.apply_preset("Elevated Plus Maze")
 
-    assert added == 3  # only the EPM-specific behaviors
+    assert added == 5  # only the EPM-specific behaviors
     assert _names(svc) == [
         "No Behavior", "Rear", "Groom", "Walk",
         "Head Dip", "Protected Head Dip", "Stretch Attend",
+        "Protected Stretch Attend", "Freeze",
     ]
 
 

@@ -8,9 +8,10 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from abel.storage.file_store import read_yaml, write_yaml
+from abel.storage.file_store import read_json, read_yaml, write_yaml
 from abel.utils.roi_geometry import (
     normalize_roi as _normalize_roi_geom,
+    resize_roi,
     roi_shape,
     simplify_freehand,
 )
@@ -71,6 +72,49 @@ def clear_roi_config_cache() -> None:
     """Drop every cached ROI config (tests, and project teardown)."""
     with _CACHE_LOCK:
         _CONFIG_CACHE.clear()
+        _SCALE_CACHE.clear()
+
+
+# Session pixel scales read from the import manifest, keyed like the config
+# cache.  ROI sizes given in millimeters are resolved once per session per
+# call, so the manifest must not be re-parsed each time.
+_MANIFEST_FILE = Path("derived") / "review_tables" / "import_manifest.json"
+_SCALE_CACHE: dict[Path, tuple[int, int, dict[str, float]]] = {}
+
+
+def session_pixel_scales(project_root: Path) -> dict[str, float]:
+    """``{session_id: pixels_per_mm}`` for every calibrated session."""
+    path = (project_root / _MANIFEST_FILE).resolve()
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    stamp = (st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        hit = _SCALE_CACHE.get(path)
+    if hit is not None and (hit[0], hit[1]) == stamp:
+        return hit[2]
+    try:
+        raw = read_json(path, {})
+    except Exception:
+        return {}
+    raw = raw if isinstance(raw, dict) else {}
+    videos = {str(v.get("asset_id", "")): v for v in raw.get("videos", []) or []}
+    scales: dict[str, float] = {}
+    for sess in raw.get("linked_sessions", []) or []:
+        sid = str(sess.get("session_id", "")).strip()
+        val = sess.get("pixels_per_mm")
+        if val is None:
+            val = videos.get(str(sess.get("video_asset_id", "")), {}).get("pixels_per_mm")
+        try:
+            scale = float(val)
+        except (TypeError, ValueError):
+            continue
+        if sid and scale > 0:
+            scales[sid] = scale
+    with _CACHE_LOCK:
+        _SCALE_CACHE[path] = (stamp[0], stamp[1], scales)
+    return scales
 
 
 class ROIService:
@@ -182,7 +226,27 @@ class ROIService:
         cfg["roi_excluded_day_labels"] = [
             str(d) for d in (raw_excl if isinstance(raw_excl, list) else []) if d
         ]
+        # Written only when a size is set, so a project that never uses
+        # millimeter sizes keeps a byte-identical ROI file.
+        sizes = cls._clean_zone_sizes(data.get("zone_size_mm"), roi_count)
+        if any(w > 0 for w, _h in sizes):
+            cfg["zone_size_mm"] = [{"w": w, "h": h} for w, h in sizes]
         return cfg
+
+    @staticmethod
+    def _clean_zone_sizes(raw: Any, roi_count: int) -> list[tuple[float, float]]:
+        """Per-slot ``(width_mm, height_mm)``; ``(0, 0)`` where no size is set."""
+        out: list[tuple[float, float]] = []
+        items = raw if isinstance(raw, list) else []
+        for i in range(roi_count):
+            item = items[i] if i < len(items) and isinstance(items[i], dict) else {}
+            try:
+                w = max(0.0, float(item.get("w", 0) or 0))
+                h = max(0.0, float(item.get("h", 0) or 0))
+            except (TypeError, ValueError):
+                w, h = 0.0, 0.0
+            out.append((w, h) if w > 0 else (0.0, 0.0))
+        return out
 
     def load(self, project_root: Path, *, mutable: bool = True) -> dict[str, Any]:
         """Return the project's ROI config.
@@ -323,13 +387,85 @@ class ROIService:
                 else:
                     p_roi = self._normalize_roi(proj_zones[i]) if i < len(proj_zones) else self._default_roi()
                     result.append(p_roi)
-            return result
+            return self.apply_mm_sizes(project_root, result, subject_id)
 
         result = []
         for i in range(roi_count):
             z = proj_zones[i] if i < len(proj_zones) else self._default_roi()
             result.append(self._normalize_roi(z))
-        return result
+        return self.apply_mm_sizes(project_root, result, subject_id)
+
+    # ── ROI sizes in millimeters ──────────────────────────────────────
+    #
+    # A zone can carry a physical size.  The drawn shape then only fixes where
+    # the zone sits; its size comes from each session's own pixels-per-mm, so
+    # the zone covers the same physical area when the camera distance differs
+    # between sessions.
+
+    def zone_sizes_mm(self, project_root: Path) -> list[tuple[float, float]]:
+        """Per-slot ``(width_mm, height_mm)``; ``(0, 0)`` where no size is set."""
+        cfg = self.load(project_root, mutable=False)
+        roi_count = max(1, int(cfg.get("roi_count", 1)))
+        return self._clean_zone_sizes(cfg.get("zone_size_mm"), roi_count)
+
+    def uses_mm_sizes(self, project_root: Path) -> bool:
+        return any(w > 0 for w, _h in self.zone_sizes_mm(project_root))
+
+    def set_zone_size_mm(
+        self, project_root: Path, index: int, width_mm: float, height_mm: float = 0.0,
+    ) -> bool:
+        """Set one slot's size; a width of 0 turns it off.  False when unchanged."""
+        sizes = self.zone_sizes_mm(project_root)
+        if not 0 <= index < len(sizes):
+            return False
+        w = max(0.0, float(width_mm))
+        new = (w, max(0.0, float(height_mm))) if w > 0 else (0.0, 0.0)
+        if sizes[index] == new:
+            return False
+        sizes[index] = new
+        cfg = self.load(project_root)
+        cfg["zone_size_mm"] = [{"w": sw, "h": sh} for sw, sh in sizes]
+        self.save(project_root, cfg)
+        return True
+
+    @staticmethod
+    def pixels_per_mm_for_key(project_root: Path, subject_id: str | None) -> float | None:
+        """Pixel scale of the session named by a ``"subject::session"`` key."""
+        key = str(subject_id or "")
+        if "::" not in key:
+            return None
+        return session_pixel_scales(project_root).get(key.split("::", 1)[1].strip())
+
+    def apply_mm_sizes(
+        self, project_root: Path, zones: list[dict], subject_id: str | None,
+    ) -> list[dict]:
+        """Resize *zones* to the project's millimeter sizes for one session.
+
+        Zones are returned as drawn when no size is set, or when the key names
+        no session or the session has no pixel scale.
+        """
+        sizes = self.zone_sizes_mm(project_root)
+        if not any(w > 0 for w, _h in sizes):
+            return zones
+        ppm = self.pixels_per_mm_for_key(project_root, subject_id)
+        if not ppm:
+            return zones
+        out = []
+        for i, zone in enumerate(zones):
+            w_mm, h_mm = sizes[i] if i < len(sizes) else (0.0, 0.0)
+            out.append(resize_roi(zone, w_mm * ppm, h_mm * ppm) if w_mm > 0 else zone)
+        return out
+
+    def sessions_missing_scale(
+        self, project_root: Path, subject_keys: list[str],
+    ) -> list[str]:
+        """Keys whose millimeter-sized zones fall back to the drawn pixel size."""
+        if not self.uses_mm_sizes(project_root):
+            return []
+        return [
+            key for key in subject_keys
+            if not self.pixels_per_mm_for_key(project_root, key)
+        ]
 
     def get_roi_excluded_days(self, project_root: Path) -> list[str]:
         """Return day labels for which ROI features should be suppressed."""

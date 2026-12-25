@@ -436,6 +436,54 @@ def translate_roi(
     })
 
 
+def resize_roi(roi: Any, width_px: float, height_px: float = 0.0) -> dict[str, Any]:
+    """Return a copy of *roi* resized about its center to a bounding box.
+
+    Backs ROI sizes given in millimeters: the drawn shape fixes where the zone
+    sits, and the size comes from the session's own pixel scale.
+
+    * ``circle``: *width_px* is the diameter; *height_px* is ignored.
+    * ``rect`` / ``polygon``: the bounding box becomes *width_px* by
+      *height_px*.  A *height_px* of 0 keeps the drawn proportions.
+
+    An ROI with no area, or a non-positive *width_px*, is returned unchanged.
+    """
+    norm = normalize_roi(roi)
+    x, y, w, h = int(norm["x"]), int(norm["y"]), int(norm["w"]), int(norm["h"])
+    if width_px <= 0 or w <= 0 or h <= 0:
+        return norm
+    shape = roi_shape(norm)
+    if shape == "circle":
+        return normalize_roi({
+            "shape": "circle",
+            "cx": norm["cx"],
+            "cy": norm["cy"],
+            "r": float(width_px) / 2.0,
+        })
+    fx = float(width_px) / float(w)
+    fy = (float(height_px) / float(h)) if height_px > 0 else fx
+    if shape == "polygon":
+        pts = _polygon_points(norm)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        # Scale about the middle of the true vertex extent, so the outline
+        # grows evenly on every side.
+        mx = (min(xs) + max(xs)) / 2.0
+        my = (min(ys) + max(ys)) / 2.0
+        return normalize_roi({
+            "shape": "polygon",
+            "points": [[mx + (p[0] - mx) * fx, my + (p[1] - my) * fy] for p in pts],
+        })
+    new_w = max(1, int(round(w * fx)))
+    new_h = max(1, int(round(h * fy)))
+    return normalize_roi({
+        "x": int(round(x + w / 2.0 - new_w / 2.0)),
+        "y": int(round(y + h / 2.0 - new_h / 2.0)),
+        "w": new_w,
+        "h": new_h,
+    })
+
+
 # ── Polygon post-processing (freehand cleanup) ────────────────────────────────
 
 def chaikin_smooth(points: list[list[float]], iterations: int = 2) -> list[list[float]]:
